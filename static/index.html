@@ -253,7 +253,7 @@
       return Boolean(row[key]);
     }
 
-    function marketRow(row, awaitingConfirmation = false) {
+    function marketRow(row, awaitingConfirmation = false, confirmationExhausted = false) {
       const tr = document.createElement('tr');
       const ticker = document.createElement('button');
       ticker.type = 'button';
@@ -263,14 +263,20 @@
       ticker.setAttribute('aria-label', `查看 ${row.symbol} 詳細資料`);
       const symbolCell = tr.insertCell();
       symbolCell.append(ticker);
-      if (awaitingConfirmation) {
+      const statusParts = [];
+      if (awaitingConfirmation && confirmationExhausted) statusParts.push('待複核');
+      else if (row.data_status || row.data_missing) statusParts.push('資料缺漏');
+      else if (awaitingConfirmation) statusParts.push('複核中');
+      if (row.indicator_status) statusParts.push(row.indicator_status);
+      const statusText = statusParts.join(' · ');
+      if (statusText) {
         const note = document.createElement('small');
         note.className = 'sub';
-        note.textContent = ' 待複核';
+        note.textContent = ` ${statusText}`;
         symbolCell.append(note);
       }
       const spikeDate = row.spike_dates?.at(-1) || '';
-      const fields = [
+      const fields = row.data_missing ? Array(8).fill(['', '']) : [
         [stockPrice(row.close), ''], [formatChangeAmount(row), row.change_pct >= 0 ? 'positive' : 'negative'], [pct(row.change_pct), row.change_pct >= 0 ? 'positive' : 'negative'],
         [row.golden, 'sigbull'], [row.positive, 'sigbull'], [row.negative, 'sigbear'], [row.death, 'sigbear'],
         [spikeDate, spikeDate ? 'volhot' : '']
@@ -321,7 +327,14 @@
       if (!snapshot) return;
       const group = $('#marketGroup').value;
       const all = group === 'all';
-      const groupRows = all ? snapshot.rows : snapshot.rows.filter(row => row.groups.includes(group));
+      const validGroupRows = all ? snapshot.rows : snapshot.rows.filter(row => row.groups.includes(group));
+      const missingItems = (snapshot.missing || []).filter(item => all || item.groups.includes(group));
+      const existingSymbols = new Set(validGroupRows.map(row => row.symbol));
+      const placeholders = missingItems.filter(item => !existingSymbols.has(item.symbol)).map(item => ({
+        symbol: item.symbol, groups: item.groups, data_missing: true, data_status: '資料缺漏',
+        missing_reason: item.reason, avg_dollar_volume: -1
+      }));
+      const groupRows = [...validGroupRows, ...placeholders];
       const coverage = all ? snapshot : snapshot.groups[group];
       showMissingTargets(group);
       const matchingRows = groupRows.filter(row => matchesFilter(row, marketFilter));
@@ -361,9 +374,10 @@
       }
       const confirming = snapshot.phase === 'confirmation';
       const pending = new Set(snapshot.confirmation_pending || []);
-      marketBody.replaceChildren(...visibleRows.map(row => marketRow(row, confirming && pending.has(row.symbol))));
+      marketBody.replaceChildren(...visibleRows.map(row => marketRow(
+        row, confirming && pending.has(row.symbol), snapshot.confirmation_exhausted)));
       const targets = coverage?.target_count;
-      const meta = [`交易日 ${snapshot.as_of}`, `有行情 ${groupRows.length} / ${targets ?? '—'} 檔`];
+      const meta = [`交易日 ${snapshot.as_of}`, `有行情 ${coverage?.count ?? validGroupRows.length} / ${targets ?? '—'} 檔`];
       if (confirming) {
         const confirmed = groupRows.filter(row => !pending.has(row.symbol)).length;
         meta.push(`收盤複核 ${confirmed} / ${targets ?? '—'} 檔`);

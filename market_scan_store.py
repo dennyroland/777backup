@@ -23,6 +23,9 @@ MACD_CROSS_WINDOW = 120
 VOLUME_WINDOW = 5
 VOLUME_BASELINE_WINDOW = 60
 MINIMUM_PRICE_BARS = 35
+MINIMUM_VOLUME_BARS = VOLUME_WINDOW + VOLUME_BASELINE_WINDOW
+MAX_CONFIRMATION_RETRIES = 3
+RETRY_INTERVAL = timedelta(hours=1)
 
 
 class ScanUnavailable(RuntimeError):
@@ -54,6 +57,8 @@ def init_schema(db):
     # NULL pending means a confirmation has started but none has been published yet.
     db.execute("""CREATE TABLE IF NOT EXISTS market_scan_confirmations (
         session_date TEXT PRIMARY KEY, first_attempt_id INTEGER NOT NULL, pending TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS market_invalid_symbols (
+        symbol TEXT PRIMARY KEY, confirmed_at TEXT NOT NULL, reason TEXT NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS market_bars (
         symbol TEXT NOT NULL, day TEXT NOT NULL, close REAL NOT NULL, volume REAL NOT NULL,
         PRIMARY KEY(symbol,day))""")
@@ -79,8 +84,9 @@ def save_sheet_lists(db_path, groups, *, read_at=None):
     updated_at = read_at or _now()
     with _db(db_path) as db:
         init_schema(db)
+        invalid = {row[0] for row in db.execute("SELECT symbol FROM market_invalid_symbols")}
         for list_key in ("sheet", "etf"):
-            symbols = groups.get(list_key, [])
+            symbols = [symbol for symbol in groups.get(list_key, []) if symbol not in invalid]
             db.execute("DELETE FROM market_universe_lists WHERE list_key=?", (list_key,))
             db.executemany(
                 "INSERT INTO market_universe_lists(list_key,symbol,position,updated_at,read_at) VALUES(?,?,?,?,?)",
@@ -125,7 +131,25 @@ def _confirmation(db, day):
         return None
     return db.execute("SELECT * FROM market_scan_confirmations WHERE session_date=?", (day,)).fetchone()
 
-def needs_scheduled_scan(db_path, session_date, *, phase="preliminary", max_partial_retries=2):
+def _retry_interval_elapsed(db, session_date, *, after_id=0, now=None):
+    if now is None:
+        return True
+    latest = db.execute("""SELECT started_at,finished_at,status FROM market_scan_attempts
+                           WHERE session_date=? AND id>? ORDER BY id DESC LIMIT 1""",
+                        (session_date, after_id)).fetchone()
+    if latest is None:
+        return True
+    if latest["status"] == "running":
+        return False
+    completed = latest["finished_at"] or latest["started_at"]
+    try:
+        current = now if now.utcoffset() is not None else now.replace(tzinfo=timezone.utc)
+        return datetime.fromisoformat(completed) + RETRY_INTERVAL <= current.astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        return False
+
+
+def needs_scheduled_scan(db_path, session_date, *, phase="preliminary", max_partial_retries=MAX_CONFIRMATION_RETRIES, now=None):
     if phase not in ("preliminary", "confirmation"):
         raise ValueError("未知的掃描階段。")
     latest = latest_completed_session(db_path)
@@ -137,7 +161,12 @@ def needs_scheduled_scan(db_path, session_date, *, phase="preliminary", max_part
         with _db(db_path, readonly=True) as db:
             attempted = db.execute("SELECT COUNT(*) FROM market_scan_attempts WHERE session_date=?",
                                    (session_date.isoformat(),)).fetchone()[0]
-        return attempted <= max_partial_retries
+        if attempted == 0:
+            return True
+        if attempted > max_partial_retries:
+            return False
+        with _db(db_path, readonly=True) as db:
+            return _retry_interval_elapsed(db, session_date.isoformat(), now=now)
     day = session_date.isoformat()
     with _db(db_path, readonly=True) as db:
         db.execute("BEGIN")
@@ -149,16 +178,9 @@ def needs_scheduled_scan(db_path, session_date, *, phase="preliminary", max_part
                 return False
             retries = db.execute("SELECT COUNT(*) FROM market_scan_attempts WHERE session_date=? AND id>?",
                                  (day, confirmation["first_attempt_id"])).fetchone()[0]
-            return retries < max_partial_retries
-        if confirmation is not None:
-            return False
-        snapshot = db.execute("SELECT missing FROM daily_market_scans WHERE session_date=?", (day,)).fetchone()
-        if not json.loads(snapshot["missing"]):
-            return False
-        attempts = db.execute("""SELECT COUNT(*) FROM market_scan_attempts WHERE session_date=? AND id >
-                (SELECT MIN(id) FROM market_scan_attempts WHERE session_date=? AND status='complete')""",
-                              (day, day)).fetchone()[0]
-        return attempts < max_partial_retries
+            return retries < max_partial_retries and _retry_interval_elapsed(
+                db, day, after_id=confirmation["first_attempt_id"] - 1, now=now)
+        return False
 
 def _load_groups(loader):
     if loader is None:
@@ -277,6 +299,71 @@ def _cached_history_count(db_path, symbol, session):
         count += 1
     return count
 
+
+def _cached_frame(db_path, symbol, session):
+    if not db_path or not Path(db_path).is_file():
+        return None
+    with _db(db_path, readonly=True) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='market_bars'").fetchone():
+            return None
+        records = db.execute("SELECT day,open,high,low,close,volume FROM market_bars "
+                             "WHERE symbol=? AND day<=? ORDER BY day DESC LIMIT ?",
+                             (symbol, session.isoformat(), PRICE_WINDOW)).fetchall()
+    if not records:
+        return None
+    frame = pd.DataFrame.from_records(records[::-1], columns=["day", "Open", "High", "Low", "Close", "Volume"])
+    frame.index = pd.to_datetime(frame.pop("day"))
+    return frame
+
+
+def _retryable_reason(reason):
+    text = str(reason).lower()
+    return any(token in text for token in ("無可用日線", "缺少當日收盤", "未提供該代號", "network", "timeout", "連線", "網路", "暫時"))
+
+
+def _is_explicitly_invalid_ticker(symbol):
+    """Only Yahoo's explicit missing-ticker exception is strong enough to purge a symbol."""
+    try:
+        yf.Ticker(symbol).history(period="5d", interval="1d", raise_errors=True)
+    except Exception as exc:
+        if type(exc).__name__ == "YFTickerMissingError":
+            return str(exc) or "Yahoo Finance 回報代號不存在或已下市"
+    return None
+
+
+def _purge_invalid_symbols(db_path, invalid):
+    if not invalid:
+        return
+    with _db(db_path) as db:
+        init_schema(db)
+        for symbol, reason in invalid.items():
+            db.execute("INSERT OR REPLACE INTO market_invalid_symbols(symbol,confirmed_at,reason) VALUES(?,?,?)",
+                       (symbol, _now(), str(reason)))
+            db.execute("DELETE FROM market_bars WHERE symbol=?", (symbol,))
+            db.execute("DELETE FROM market_universe_lists WHERE symbol=?", (symbol,))
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_holdings'").fetchone():
+                db.execute("DELETE FROM user_holdings WHERE symbol=?", (symbol,))
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='alerts'").fetchone():
+                db.execute("DELETE FROM alerts WHERE symbol=?", (symbol,))
+        for saved in db.execute("SELECT session_date,members,results,missing FROM daily_market_scans").fetchall():
+            members = json.loads(saved["members"])
+            changed = False
+            for key, roster in members.items():
+                filtered = [symbol for symbol in roster if symbol not in invalid]
+                changed |= len(filtered) != len(roster)
+                members[key] = filtered
+            results, missing = json.loads(saved["results"]), json.loads(saved["missing"])
+            for symbol in invalid:
+                changed |= results.pop(symbol, None) is not None
+                changed |= missing.pop(symbol, None) is not None
+            if changed:
+                db.execute("UPDATE daily_market_scans SET members=?,results=?,missing=? WHERE session_date=?",
+                           (json.dumps(members), json.dumps(results), json.dumps(missing), saved["session_date"]))
+        for row in db.execute("SELECT session_date,pending FROM market_scan_confirmations WHERE pending IS NOT NULL"):
+            pending = [symbol for symbol in json.loads(row["pending"]) if symbol not in invalid]
+            db.execute("UPDATE market_scan_confirmations SET pending=? WHERE session_date=?",
+                       (json.dumps(pending), row["session_date"]))
+
 def _calculate(symbol, frame, session, *, db_path=None, published_count=0):
     if frame is None or not {"Close", "Volume"}.issubset(frame.columns):
         raise ValueError("無可用日線")
@@ -291,55 +378,62 @@ def _calculate(symbol, frame, session, *, db_path=None, published_count=0):
     data = data.replace([np.inf, -np.inf], np.nan).dropna(subset=["Close"])
     if data.empty:
         raise ValueError("無可用日線")
-    if data.index[-1].date() != session:
-        raise ValueError(f"缺少當日收盤，最近資料為 {data.index[-1].date().isoformat()}")
+    latest_day = data.index[-1].date()
     fresh_count = len(data)
     required_volume_bars = VOLUME_WINDOW + VOLUME_BASELINE_WINDOW
     if fresh_count < required_volume_bars and published_count:
         data = _extend_confirmed_history(db_path, symbol, data, published_count)
-    if len(data) < MINIMUM_PRICE_BARS:
-        raise ValueError(f"日線不足 {MINIMUM_PRICE_BARS} 根（目前 {len(data)} 根）")
     close, volume = data["Close"], data["Volume"]
     checked_volume_bars = min(len(volume), required_volume_bars)
     if (close <= 0).any() or volume.tail(checked_volume_bars).isna().any() or (volume.tail(checked_volume_bars) < 0).any():
         raise ValueError("價格或成交量不完整")
-    macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
-    signal = macd.ewm(span=9, adjust=False).mean()
-    previous_macd, previous_signal = macd.shift(), signal.shift()
-    cross_window = min(len(macd), MACD_CROSS_WINDOW)
-    cross_offset = len(macd) - cross_window
-    qualifying_crosses = qualifying_macd_crosses(macd.tail(cross_window), signal.tail(cross_window))
-    crosses = {
-        "golden": pd.Series(False, index=macd.index),
-        "death": pd.Series(False, index=macd.index),
-        "positive": (previous_macd <= 0) & (macd > 0),
-        "negative": (previous_macd >= 0) & (macd < 0),
-    }
-    for kind, indexes in qualifying_crosses.items():
-        if indexes:
-            crosses[kind].iloc[[cross_offset + index for index in indexes]] = True
-    events = {}
-    for kind, condition in crosses.items():
-        recent = condition.tail(EVENT_WINDOW)
-        days = recent.index[recent]
-        events[kind] = days[-1].date().isoformat() if len(days) else ""
-    _normalize_recent_signals(events)
+    has_macd = len(data) >= MINIMUM_PRICE_BARS
+    has_volume_indicators = len(data) >= MINIMUM_VOLUME_BARS
+    macd = signal = None
+    events = {kind: "" for kind in ("golden", "death", "positive", "negative")}
+    if has_macd:
+        macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
+        signal = macd.ewm(span=9, adjust=False).mean()
+        previous_macd, previous_signal = macd.shift(), signal.shift()
+        cross_window = min(len(macd), MACD_CROSS_WINDOW)
+        cross_offset = len(macd) - cross_window
+        qualifying_crosses = qualifying_macd_crosses(macd.tail(cross_window), signal.tail(cross_window))
+        crosses = {
+            "golden": pd.Series(False, index=macd.index),
+            "death": pd.Series(False, index=macd.index),
+            "positive": (previous_macd <= 0) & (macd > 0),
+            "negative": (previous_macd >= 0) & (macd < 0),
+        }
+        for kind, indexes in qualifying_crosses.items():
+            if indexes:
+                crosses[kind].iloc[[cross_offset + index for index in indexes]] = True
+        for kind, condition in crosses.items():
+            recent = condition.tail(EVENT_WINDOW)
+            days = recent.index[recent]
+            events[kind] = days[-1].date().isoformat() if len(days) else ""
+        _normalize_recent_signals(events)
     # Compare the highest-volume day in the latest five sessions with a trimmed
     # prior-60-session mean, excluding the two largest baseline volumes.
-    baseline = volume.iloc[-required_volume_bars:-VOLUME_WINDOW] if len(volume) >= required_volume_bars else None
+    baseline = volume.iloc[-required_volume_bars:-VOLUME_WINDOW] if has_volume_indicators else None
     baseline_volume = (float(baseline.nlargest(VOLUME_BASELINE_WINDOW - 2).mean())
                        if baseline is not None and len(baseline) == VOLUME_BASELINE_WINDOW else 0.0)
     last_volume = float(volume.iloc[-1])
-    recent_volumes = volume.iloc[-VOLUME_WINDOW:]
+    recent_volumes = volume.iloc[-VOLUME_WINDOW:] if has_volume_indicators else volume.iloc[-1:]
     highest_volume_date = recent_volumes.idxmax()
     highest_volume = float(recent_volumes.loc[highest_volume_date])
     volume_pct = (highest_volume / baseline_volume - 1) * 100 if baseline_volume else 0.0
     spike_dates = [highest_volume_date.date().isoformat()] if baseline_volume and highest_volume > 1.5 * baseline_volume else []
-    row = dict(symbol=symbol, date=session.isoformat(), close=float(close.iloc[-1]),
-               change_pct=float((close.iloc[-1] / close.iloc[-2] - 1) * 100),
+    row = dict(symbol=symbol, date=latest_day.isoformat(), data_status="" if latest_day == session else "資料缺漏",
+               close=float(close.iloc[-1]),
+               change_pct=float((close.iloc[-1] / close.iloc[-2] - 1) * 100) if len(close) > 1 else 0.0,
                volume=last_volume, vol_pct=volume_pct, spike=bool(spike_dates), spike_dates=spike_dates,
-               avg_dollar_volume=float((close * volume).tail(20).mean()), macd=float(macd.iloc[-1]),
-               signal=float(signal.iloc[-1]), bar_count=min(len(close), PRICE_WINDOW), **events)
+               avg_dollar_volume=float((close * volume).tail(20).mean()),
+               macd=float(macd.iloc[-1]) if has_macd else None,
+               signal=float(signal.iloc[-1]) if has_macd else None,
+               bar_count=min(len(close), PRICE_WINDOW), **events)
+    row["indicator_status"] = ("" if has_volume_indicators else
+                                (f"爆量指標需 {MINIMUM_VOLUME_BARS} 根日線" if has_macd else
+                                 f"日線不足 {MINIMUM_PRICE_BARS} 根，暫不計算指標"))
     if len(data) > fresh_count:
         row["stored_history_bars"] = len(data) - fresh_count
     if any(not math.isfinite(value) for value in row.values() if isinstance(value, float)):
@@ -355,7 +449,7 @@ def _calculate(symbol, frame, session, *, db_path=None, published_count=0):
     return row, bars
 
 def _download_results(symbols, session, download, *, db_path, published_rows):
-    rows, bars, missing = {}, [], {}
+    rows, bars, missing, invalid = {}, [], {}, {}
     pending = list(symbols)
     cached_counts = {symbol: _cached_history_count(db_path, symbol, session) for symbol in pending}
     for size in (40, 12, 1):
@@ -367,12 +461,14 @@ def _download_results(symbols, session, download, *, db_path, published_rows):
             # Reuse the 200-bar SQLite history on routine daily scans. Newly added
             # symbols still get a long initial download so their indicators warm up.
             history_days = 45 if all(cached_counts.get(symbol, 0) >= PRICE_WINDOW for symbol in batch) else 390
+            download_failed = False
             try:
                 frame = download(batch, start=(session - timedelta(days=history_days)).isoformat(),
                                  end=(session + timedelta(days=1)).isoformat(), interval="1d", auto_adjust=True,
                                  group_by="ticker", threads=4, progress=False, timeout=25, multi_level_index=True)
             except Exception:
                 frame = None
+                download_failed = True
             for symbol in batch:
                 try:
                     # Retry the provider for full history before considering the stored prefix.
@@ -381,7 +477,11 @@ def _download_results(symbols, session, download, *, db_path, published_rows):
                     # contains complete OHLC bars suitable for detail charts.
                     published_count = min(int(published.get("bar_count") or PRICE_WINDOW),
                                            cached_counts.get(symbol, 0))
-                    row, history = _calculate(symbol, _symbol_frame(frame, symbol, len(batch)), session,
+                    symbol_data = _symbol_frame(frame, symbol, len(batch))
+                    missing_from_response = symbol_data is None or symbol_data.empty
+                    if missing_from_response:
+                        symbol_data = _cached_frame(db_path, symbol, session)
+                    row, history = _calculate(symbol, symbol_data, session,
                                               db_path=db_path, published_count=published_count)
                 except ValueError as exc:
                     reason = str(exc) if str(exc).startswith(("無", "缺少", "日線", "價格")) else "無法讀取日線資料"
@@ -390,9 +490,24 @@ def _download_results(symbols, session, download, *, db_path, published_rows):
                 else:
                     rows[symbol] = row
                     bars.extend(history)
-                    missing.pop(symbol, None)
+                    if download_failed or missing_from_response:
+                        missing[symbol] = (f"網路連線問題，暫用 {row['date']} 資料庫行情" if download_failed
+                                           else f"Yahoo未提供該代號行情，暫用 {row['date']} 資料庫行情")
+                    elif row.get("data_status"):
+                        missing[symbol] = f"缺少當日收盤，顯示 {row['date']} 最近資料"
+                    else:
+                        missing.pop(symbol, None)
         pending = list(missing)
-    return rows, bars, missing
+    # A missing-ticker response is different from a temporary provider outage.
+    # Verify only the small residual set after the batched requests have failed.
+    if len(pending) <= 32:
+        for symbol in pending:
+            reason = _is_explicitly_invalid_ticker(symbol)
+            if reason:
+                invalid[symbol] = reason
+                missing.pop(symbol, None)
+                rows.pop(symbol, None)
+    return rows, bars, missing, invalid
 
 def run_scan(db_path, session_date, *, phase="preliminary", load_universe=None, download=None):
     """Publish one session; the first confirmation re-fetches the entire initial roster."""
@@ -447,19 +562,31 @@ def _run_locked(db_path, session, phase, loader, download):
                 personal_symbols = []
         targets = list(dict.fromkeys([*targets, *personal_symbols]))
         with _db(db_path) as db:
+            invalid_symbols = {row[0] for row in db.execute("SELECT symbol FROM market_invalid_symbols")}
+        targets = [symbol for symbol in targets if symbol not in invalid_symbols]
+        groups = {key: [symbol for symbol in symbols if symbol not in invalid_symbols]
+                  for key, symbols in groups.items()}
+        with _db(db_path) as db:
             db.execute("UPDATE market_scan_attempts SET target_count=?, result_count=? WHERE id=?",
                        (len(targets), len(rows), attempt))
         if phase == "confirmation":
             requested = targets if pending is None else pending
         else:
             requested = [s for s in targets if s not in rows]
-        fresh, bars, missing = _download_results(requested, session, download, db_path=db_path,
-                                                published_rows=rows if phase == "confirmation" else {})
-        if phase == "confirmation" and not fresh:
+        fresh, bars, missing, invalid = _download_results(requested, session, download, db_path=db_path,
+                                                          published_rows=rows if phase == "confirmation" else {})
+        _purge_invalid_symbols(db_path, invalid)
+        for symbol in invalid:
+            rows.pop(symbol, None)
+            missing.pop(symbol, None)
+        targets = [symbol for symbol in targets if symbol not in invalid]
+        groups = {key: [symbol for symbol in symbols if symbol not in invalid]
+                  for key, symbols in groups.items()}
+        if phase == "confirmation" and not fresh and saved:
             # Keep the already-published preliminary snapshot visible and retry
             # the confirmation later. A provider miss for one or every symbol
             # must not turn good preliminary quotes into a failed publication.
-            retry_symbols = list(missing) or list(requested)
+            retry_symbols = [symbol for symbol, reason in missing.items() if _retryable_reason(reason)]
             finished = _now()
             message = "複核未取得新行情；保留初掃資料，稍後重試。"
             with _db(db_path) as db:
@@ -470,10 +597,8 @@ def _run_locked(db_path, session, phase, loader, download):
             return dict(status="partial", phase=phase, as_of=day, count=len(rows), target_count=len(targets),
                         missing_count=len(missing), confirmation_pending_count=len(retry_symbols))
         rows.update(fresh)
-        if not rows:
-            raise ScanUnavailable("初掃尚未取得任何有效行情；保留上一交易日資料並稍後重試。")
         finished = _now()
-        unavailable = {s: reason for s, reason in missing.items() if s not in rows}
+        unavailable = dict(missing)
         with _db(db_path) as db:
             db.executemany("""INSERT INTO market_bars(symbol,day,open,high,low,close,volume)
                             VALUES(?,?,?,?,?,?,?)
@@ -486,15 +611,16 @@ def _run_locked(db_path, session, phase, loader, download):
                         VALUES(?,?,?,?,?) ON CONFLICT(session_date) DO UPDATE SET
                         published_at=excluded.published_at,results=excluded.results,missing=excluded.missing""",
                        (day, finished, json.dumps(groups), json.dumps(rows, allow_nan=False), json.dumps(unavailable)))
+            retry_symbols = [symbol for symbol, reason in missing.items() if _retryable_reason(reason)]
             if phase == "confirmation":
                 db.execute("UPDATE market_scan_confirmations SET pending=? WHERE session_date=?",
-                           (json.dumps(list(missing)), day))
+                           (json.dumps(retry_symbols), day))
             db.execute("""UPDATE market_scan_attempts SET status='complete',finished_at=?,result_count=?,missing=?
                         WHERE id=?""", (finished, len(rows), json.dumps(missing), attempt))
         if phase == "confirmation":
             confirm_sheet_lists(db_path, finished)
         return dict(status="complete", phase=phase, as_of=day, count=len(rows), target_count=len(targets),
-                    missing_count=len(unavailable), confirmation_pending_count=len(missing) if phase == "confirmation" else None)
+                    missing_count=len(unavailable), confirmation_pending_count=len(retry_symbols) if phase == "confirmation" else None)
     except Exception as exc:
         message = str(exc) if isinstance(exc, ScanUnavailable) else "掃描未完成，請查看排程紀錄。"
         with _db(db_path) as db:
@@ -523,11 +649,19 @@ def read_scan(db_path, group="all", as_of=None):
         confirmation = _confirmation(db, saved["session_date"]) if saved else None
         attempt_confirmation = _confirmation(db, attempt["session_date"]) if attempt else None
         persisted_lists = {}
+        invalid_symbols = set()
+        confirmation_attempts = 0
+        if confirmation is not None:
+            confirmation_attempts = db.execute(
+                "SELECT COUNT(*) FROM market_scan_attempts WHERE session_date=? AND id>=?",
+                (saved["session_date"], confirmation["first_attempt_id"])).fetchone()[0]
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='market_universe_lists'").fetchone():
             for key in ("sheet", "etf"):
                 persisted_lists[key] = [row[0] for row in db.execute(
                     "SELECT symbol FROM market_universe_lists WHERE list_key=? ORDER BY position", (key,)
                 )]
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='market_invalid_symbols'").fetchone():
+            invalid_symbols = {row[0] for row in db.execute("SELECT symbol FROM market_invalid_symbols")}
     latest_attempt = None
     if attempt:
         confirmation_attempt = attempt_confirmation and attempt["id"] >= attempt_confirmation["first_attempt_id"]
@@ -544,6 +678,8 @@ def read_scan(db_path, group="all", as_of=None):
     # AI-power roster even before the next scheduled market scan refreshes it.
     from market_universe import AI_POWER_SYMBOLS
     groups["energy"] = AI_POWER_SYMBOLS.copy()
+    groups = {key: [symbol for symbol in symbols if symbol not in invalid_symbols]
+              for key, symbols in groups.items()}
     # Normalize persisted rows so opposite directions cannot be selected together.
     for row in results.values():
         _normalize_recent_signals(row)
@@ -551,12 +687,12 @@ def read_scan(db_path, group="all", as_of=None):
     # so a newly imported list is visible before the next full market scan.
     for key, roster in persisted_lists.items():
         if roster:
-            groups[key] = roster
+            groups[key] = [symbol for symbol in roster if symbol not in invalid_symbols]
     membership, summaries = {}, {}
     for key, symbols in groups.items():
         for rank, symbol in enumerate(symbols, start=1):
             membership.setdefault(symbol, {})[key] = rank
-        count = sum(symbol in results for symbol in symbols)
+        count = sum(symbol in results and symbol not in missing_reasons for symbol in symbols)
         summaries[key] = dict(label=GROUP_LABELS[key], count=count, target_count=len(symbols), missing_count=len(symbols)-count)
     for key, label in GROUP_LABELS.items():
         summaries.setdefault(key, dict(label=label, count=0, target_count=0, missing_count=0))
@@ -565,8 +701,12 @@ def read_scan(db_path, group="all", as_of=None):
     for symbol in symbols:
         ranks = membership[symbol]
         if symbol in results:
-            rows.append(dict(results[symbol], groups=list(ranks), group_ranks=ranks))
-        else:
+            row = dict(results[symbol], groups=list(ranks), group_ranks=ranks)
+            if symbol in missing_reasons:
+                row["data_status"] = "資料缺漏"
+                row["missing_reason"] = missing_reasons[symbol]
+            rows.append(row)
+        if symbol not in results or symbol in missing_reasons:
             reason = missing_reasons.get(symbol, "尚未有此交易日的掃描行情。")
             missing.append(dict(symbol=symbol, reason=reason, groups=list(ranks), group_ranks=ranks))
     if group == "all":
@@ -574,10 +714,12 @@ def read_scan(db_path, group="all", as_of=None):
     checked = confirmation is not None and confirmation["pending"] is not None
     pending = set(json.loads(confirmation["pending"])) if checked else membership.keys()
     awaiting = [s for s in symbols if s in pending]
+    confirmation_exhausted = bool(checked and pending and confirmation_attempts >= 1 + MAX_CONFIRMATION_RETRIES)
     return dict(status="complete", group=group, group_label=GROUP_LABELS.get(group, "全部"), groups=summaries,
                 as_of=saved["session_date"], published_at=saved["published_at"], latest_attempt=latest_attempt,
                 phase="confirmation" if checked else "preliminary", confirmation_pending=awaiting,
                 confirmation_pending_count=len(awaiting),
+                confirmation_exhausted=confirmation_exhausted,
                 target_count=len(symbols), count=len(rows), missing_count=len(missing), missing=missing, rows=rows,
                 volume_threshold=1.5, volume_window=VOLUME_WINDOW,
                 volume_baseline_window=VOLUME_BASELINE_WINDOW,

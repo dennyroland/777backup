@@ -35,7 +35,7 @@ def run_if_due(db_path: Path, now: datetime):
     close = _latest_due_close(now)
     target = close.date()
     phase = "confirmation" if now.astimezone(timezone.utc) >= close + CONFIRMATION_DELAY else "preliminary"
-    if not needs_scheduled_scan(db_path, target, phase=phase):
+    if not needs_scheduled_scan(db_path, target, phase=phase, now=now):
         return None
     return run_scan(db_path, target, phase=phase)
 
