@@ -32,6 +32,7 @@
     .list-toggle{flex:none;width:18px;height:22px;padding:0;border:0;background:transparent;color:var(--muted);font-size:10px;line-height:1}
     .list-toggle:hover{color:var(--text)}.list-toggle .chevron{display:inline-block;transition:transform .18s ease}
     .list-toggle[aria-expanded="false"] .chevron{transform:rotate(180deg)}
+    #marketListContent.is-collapsed .groupbar,#marketListContent.is-collapsed #scanFilters,#marketListContent.is-collapsed #marketRows,#marketListContent.is-collapsed .nasdaq-pagination,#marketListContent.is-collapsed #scanEmpty,#marketListContent.is-collapsed #scanMissing,#marketListContent.is-collapsed #scanNotice,#marketListContent.is-collapsed #scanRetry,#marketListContent.is-collapsed #scanProductionLink{display:none!important}
     .symbol-head{display:flex;align-items:center;justify-content:flex-start;gap:1px}.symbol-head [data-sort="symbol"]{flex:1;padding-left:0;padding-right:0}
     @media(max-width:600px){.scan-table{min-width:0;width:100%;table-layout:fixed}.scan-table th{padding:5px 1px}.scan-table th button{padding:4px 0;font-size:8px}.scan-table td{font-size:8px;padding:5px 0}.scan-table td:first-child{padding-left:1px}.scan-table td.scan-date{font-size:7px}.scanfilters button{padding:7px 9px}.groupbar select{font-size:12px}}
     .ticker-lookup{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:9px;max-width:560px}.ticker-lookup button{height:41px;white-space:nowrap}.ticker-lookup-status{min-height:0;margin-top:7px;font-size:12px}
@@ -184,7 +185,7 @@
         <div class="tablewrap">
           <table class="scan-table" aria-label="美股訊號掃描結果">
             <thead><tr>
-              <th><span class="symbol-head"><button id="toggleMarketList" class="list-toggle" type="button" aria-controls="marketListContent" aria-expanded="true" aria-label="縮小股票列表"><span class="chevron" aria-hidden="true">▼</span></button><button data-sort="symbol" title="股票代碼">代號</button></span></th>
+              <th><span class="symbol-head"><button id="toggleMarketList" class="list-toggle" type="button" aria-controls="marketRows" aria-expanded="true" aria-label="縮小股票列表"><span class="chevron" aria-hidden="true">▼</span></button><button data-sort="symbol" title="股票代碼">代號</button></span></th>
               <th><button data-sort="close" title="收盤價">收盤</button></th>
               <th><button data-sort="change_amount" title="漲跌金額（美元）">漲跌$</button></th>
               <th><button data-sort="change_pct" title="漲跌幅">%</button></th>
@@ -247,14 +248,14 @@
     const marketListContent = $('#marketListContent'), toggleMarketList = $('#toggleMarketList');
     const marketListCollapsedKey = 'denny777-market-list-collapsed';
     function setMarketListCollapsed(collapsed) {
-      marketListContent.hidden = collapsed;
+      marketListContent.classList.toggle('is-collapsed', collapsed);
       toggleMarketList.setAttribute('aria-expanded', String(!collapsed));
       toggleMarketList.setAttribute('aria-label', collapsed ? '展開股票列表' : '縮小股票列表');
       localStorage.setItem(marketListCollapsedKey, String(collapsed));
     }
     setMarketListCollapsed(localStorage.getItem(marketListCollapsedKey) === 'true');
     toggleMarketList.addEventListener('click', () => {
-      setMarketListCollapsed(!marketListContent.hidden);
+      setMarketListCollapsed(!marketListContent.classList.contains('is-collapsed'));
     });
     const publishTime = new Intl.DateTimeFormat('zh-TW', {
       timeZone:'Asia/Taipei', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', hour12:false
