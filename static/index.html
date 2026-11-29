@@ -32,6 +32,7 @@
     .list-toggle{flex:none;width:18px;height:22px;padding:0;border:0;background:transparent;color:var(--muted);font-size:10px;line-height:1}
     .list-toggle:hover{color:var(--text)}.list-toggle .chevron{display:inline-block;transition:transform .18s ease}
     .list-toggle[aria-expanded="false"] .chevron{transform:rotate(180deg)}
+    #marketListContent .symbol-head .list-toggle{display:grid;flex:0 0 20px;place-items:center;width:20px;height:24px;margin:0;padding:0!important;border:1px solid #5576a6;border-radius:6px;background:#20334c;color:#fff;font-size:13px!important;line-height:1}
     #marketListContent.is-collapsed .groupbar,#marketListContent.is-collapsed #scanFilters,#marketListContent.is-collapsed #marketRows,#marketListContent.is-collapsed .nasdaq-pagination,#marketListContent.is-collapsed #scanEmpty,#marketListContent.is-collapsed #scanMissing,#marketListContent.is-collapsed #scanNotice,#marketListContent.is-collapsed #scanRetry,#marketListContent.is-collapsed #scanProductionLink{display:none!important}
     .symbol-head{display:flex;align-items:center;justify-content:flex-start;gap:1px}.symbol-head [data-sort="symbol"]{flex:1;padding-left:0;padding-right:0}
     @media(max-width:600px){.scan-table{min-width:0;width:100%;table-layout:fixed}.scan-table th{padding:5px 1px}.scan-table th button{padding:4px 0;font-size:8px}.scan-table td{font-size:8px;padding:5px 0}.scan-table td:first-child{padding-left:1px}.scan-table td.scan-date{font-size:7px}.scanfilters button{padding:7px 9px}.groupbar select{font-size:12px}}
