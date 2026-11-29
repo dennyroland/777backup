@@ -212,15 +212,15 @@ def _symbol_frame(frame, symbol, batch_size):
     return None
 
 
-def _extend_confirmed_history(db_path, symbol, fresh, published_count):
+def _extend_confirmed_history(db_path, symbol, fresh, published_count, session):
     """Reuse older close/volume history only when fresh prices match its stored suffix."""
-    if len(fresh) < 2 or not 35 <= published_count <= PRICE_WINDOW:
+    if len(fresh) < 2 or published_count < MINIMUM_PRICE_BARS:
         return fresh
     with _db(db_path, readonly=True) as db:
         previous = db.execute("""SELECT day,open,high,low,close,volume FROM market_bars WHERE symbol=? AND day<=?
                                  ORDER BY day DESC LIMIT ?""",
-                              (symbol, fresh.index[-1].date().isoformat(), published_count)).fetchall()
-    if len(previous) != published_count:
+                              (symbol, session.isoformat(), PRICE_WINDOW)).fetchall()
+    if len(previous) < MINIMUM_PRICE_BARS:
         return fresh
     stored = pd.DataFrame.from_records(previous[::-1], columns=["day", "Open", "High", "Low", "Close", "Volume"])
     stored.index = pd.to_datetime(stored.pop("day"))
@@ -228,11 +228,10 @@ def _extend_confirmed_history(db_path, symbol, fresh, published_count):
     if overlap.empty or not np.allclose(
             overlap["Close"], fresh.loc[overlap.index, "Close"], rtol=0, atol=0.00001):
         return fresh
-    # Keep the verified stored prefix and replace its overlapping tail with the
-    # fresh suffix. Stored OHLC may be absent; close and volume still support
-    # indicators, while fresh bars progressively fill chart OHLC values.
-    prefix = stored.loc[stored.index < fresh.index[0]]
-    return pd.concat([prefix, fresh]).tail(PRICE_WINDOW)
+    # Fresh values replace matching rows; cached bars after Yahoo's latest
+    # response preserve the latest known close for this session.
+    combined = pd.concat([stored.loc[~stored.index.isin(fresh.index)], fresh])
+    return combined[~combined.index.duplicated(keep="last")].sort_index().tail(PRICE_WINDOW)
 
 
 def qualifying_macd_crosses(macd, signal):
@@ -378,11 +377,11 @@ def _calculate(symbol, frame, session, *, db_path=None, published_count=0):
     data = data.replace([np.inf, -np.inf], np.nan).dropna(subset=["Close"])
     if data.empty:
         raise ValueError("無可用日線")
-    latest_day = data.index[-1].date()
     fresh_count = len(data)
     required_volume_bars = VOLUME_WINDOW + VOLUME_BASELINE_WINDOW
     if fresh_count < required_volume_bars and published_count:
-        data = _extend_confirmed_history(db_path, symbol, data, published_count)
+        data = _extend_confirmed_history(db_path, symbol, data, published_count, session)
+    latest_day = data.index[-1].date()
     close, volume = data["Close"], data["Volume"]
     checked_volume_bars = min(len(volume), required_volume_bars)
     if (close <= 0).any() or volume.tail(checked_volume_bars).isna().any() or (volume.tail(checked_volume_bars) < 0).any():
@@ -475,8 +474,10 @@ def _download_results(symbols, session, download, *, db_path, published_rows):
                     published = published_rows.get(symbol, {})
                     # Close/volume history supports indicators even when older
                     # chart OHLC fields have not yet been backfilled.
-                    published_count = min(int(published.get("bar_count") or PRICE_WINDOW),
-                                           cached_counts.get(symbol, 0))
+                    # The published bar_count may itself come from the prior
+                    # insufficient-history bug. Trust verified close/volume bars
+                    # in SQLite, then let the overlap check validate the prefix.
+                    published_count = cached_counts.get(symbol, 0)
                     symbol_data = _symbol_frame(frame, symbol, len(batch))
                     missing_from_response = symbol_data is None or symbol_data.empty
                     if missing_from_response:
@@ -630,6 +631,74 @@ def _run_locked(db_path, session, phase, loader, download):
             raise
         raise ScanUnavailable(message) from exc
 
+def _repair_persisted_indicator_rows(db_path, as_of=None):
+    """Recalculate persisted rows whose history warning conflicts with cached bars."""
+    if not Path(db_path).is_file():
+        return
+    with _db(db_path) as db:
+        init_schema(db)
+        saved = (db.execute("SELECT session_date,results FROM daily_market_scans WHERE session_date=?", (as_of,)).fetchone()
+                 if as_of else db.execute("SELECT session_date,results FROM daily_market_scans "
+                                          "ORDER BY session_date DESC LIMIT 1").fetchone())
+    if not saved:
+        return
+    session = date.fromisoformat(saved["session_date"])
+    old_results = json.loads(saved["results"])
+    stale_symbols = [symbol for symbol, row in old_results.items()
+                     if str(row.get("indicator_status", "")).startswith((
+                         f"日線不足 {MINIMUM_PRICE_BARS} 根", f"爆量指標需 {MINIMUM_VOLUME_BARS} 根"))]
+    if not stale_symbols:
+        return
+    refreshed = {}
+    with _db(db_path, readonly=True) as db:
+        for start in range(0, len(stale_symbols), 400):
+            batch = stale_symbols[start:start + 400]
+            placeholders = ",".join("?" for _ in batch)
+            records = db.execute(f"SELECT symbol,day,open,high,low,close,volume FROM market_bars "
+                                 f"WHERE day<=? AND symbol IN ({placeholders}) ORDER BY symbol,day DESC",
+                                 [session.isoformat(), *batch]).fetchall()
+            grouped = {}
+            for record in records:
+                bucket = grouped.setdefault(record["symbol"], [])
+                if len(bucket) < PRICE_WINDOW:
+                    bucket.append(record)
+            for symbol, bars in grouped.items():
+                valid_count = sum(row["close"] is not None and row["volume"] is not None for row in bars)
+                current_status = str(old_results.get(symbol, {}).get("indicator_status", ""))
+                required_count = (MINIMUM_VOLUME_BARS if current_status.startswith("爆量指標需")
+                                  else MINIMUM_PRICE_BARS)
+                if valid_count < required_count:
+                    continue
+                frame = pd.DataFrame.from_records(
+                    [tuple(row) for row in reversed(bars)],
+                    columns=["symbol", "day", "Open", "High", "Low", "Close", "Volume"])
+                frame = frame.drop(columns="symbol").set_index("day")
+                frame.index = pd.to_datetime(frame.index)
+                try:
+                    result, _ = _calculate(symbol, frame, session)
+                except (ValueError, TypeError):
+                    continue
+                refreshed[symbol] = result
+    if not refreshed:
+        return
+    with _db(db_path) as db:
+        current = db.execute("SELECT results FROM daily_market_scans WHERE session_date=?",
+                             (session.isoformat(),)).fetchone()
+        if not current:
+            return
+        results = json.loads(current["results"])
+        changed = False
+        for symbol, row in refreshed.items():
+            existing = results.get(symbol, {})
+            if str(existing.get("indicator_status", "")).startswith((
+                    f"日線不足 {MINIMUM_PRICE_BARS} 根", f"爆量指標需 {MINIMUM_VOLUME_BARS} 根")):
+                results[symbol] = row
+                changed = True
+        if changed:
+            db.execute("UPDATE daily_market_scans SET results=? WHERE session_date=?",
+                       (json.dumps(results, allow_nan=False), session.isoformat()))
+
+
 def read_scan(db_path, group="all", as_of=None):
     """Return one coherent persisted publication; no source or quote calls on the request path."""
     if group != "all" and group not in GROUP_LABELS:
@@ -639,6 +708,7 @@ def read_scan(db_path, group="all", as_of=None):
             as_of = date.fromisoformat(as_of).isoformat()
         except ValueError:
             raise ValueError("資料日期須為 YYYY-MM-DD。") from None
+    _repair_persisted_indicator_rows(db_path, as_of)
     with _db(db_path, readonly=True) as db:
         db.execute("BEGIN")
         if as_of:
