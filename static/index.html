@@ -253,7 +253,7 @@
       return Boolean(row[key]);
     }
 
-    function marketRow(row, awaitingConfirmation = false, confirmationExhausted = false) {
+    function marketRow(row) {
       const tr = document.createElement('tr');
       const ticker = document.createElement('button');
       ticker.type = 'button';
@@ -263,18 +263,6 @@
       ticker.setAttribute('aria-label', `查看 ${row.symbol} 詳細資料`);
       const symbolCell = tr.insertCell();
       symbolCell.append(ticker);
-      const statusParts = [];
-      if (awaitingConfirmation && confirmationExhausted) statusParts.push('待複核');
-      else if (row.data_status || row.data_missing) statusParts.push('資料缺漏');
-      else if (awaitingConfirmation) statusParts.push('複核中');
-      if (row.indicator_status) statusParts.push(row.indicator_status);
-      const statusText = statusParts.join(' · ');
-      if (statusText) {
-        const note = document.createElement('small');
-        note.className = 'sub';
-        note.textContent = ` ${statusText}`;
-        symbolCell.append(note);
-      }
       const spikeDate = row.spike_dates?.at(-1) || '';
       const fields = row.data_missing ? Array(8).fill(['', '']) : [
         [stockPrice(row.close), ''], [formatChangeAmount(row), row.change_pct >= 0 ? 'positive' : 'negative'], [pct(row.change_pct), row.change_pct >= 0 ? 'positive' : 'negative'],
@@ -299,8 +287,8 @@
         panel.open = false;
         return;
       }
-      panel.open = group !== 'all';
-      panel.querySelector('summary').textContent = `尚未取得行情的代號（${missing.length} 檔）`;
+      panel.open = true;
+      panel.querySelector('summary').textContent = `資料狀態與指標說明（${missing.length} 檔）`;
       const items = missing.map(item => {
         const li = document.createElement('li');
         const symbol = document.createElement('strong');
@@ -374,8 +362,7 @@
       }
       const confirming = snapshot.phase === 'confirmation';
       const pending = new Set(snapshot.confirmation_pending || []);
-      marketBody.replaceChildren(...visibleRows.map(row => marketRow(
-        row, confirming && pending.has(row.symbol), snapshot.confirmation_exhausted)));
+      marketBody.replaceChildren(...visibleRows.map(marketRow));
       const targets = coverage?.target_count;
       const meta = [`交易日 ${snapshot.as_of}`, `有行情 ${coverage?.count ?? validGroupRows.length} / ${targets ?? '—'} 檔`];
       if (confirming) {

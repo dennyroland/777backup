@@ -213,7 +213,7 @@ def _symbol_frame(frame, symbol, batch_size):
 
 
 def _extend_confirmed_history(db_path, symbol, fresh, published_count):
-    """Reuse the older prefix only when the fresh bars match the published series' suffix."""
+    """Reuse older close/volume history only when fresh prices match its stored suffix."""
     if len(fresh) < 2 or not 35 <= published_count <= PRICE_WINDOW:
         return fresh
     with _db(db_path, readonly=True) as db:
@@ -229,8 +229,8 @@ def _extend_confirmed_history(db_path, symbol, fresh, published_count):
             overlap["Close"], fresh.loc[overlap.index, "Close"], rtol=0, atol=0.00001):
         return fresh
     # Keep the verified stored prefix and replace its overlapping tail with the
-    # fresh suffix. This also handles providers that return only the latest few
-    # bars, while rejecting a discontinuous or mismatching history.
+    # fresh suffix. Stored OHLC may be absent; close and volume still support
+    # indicators, while fresh bars progressively fill chart OHLC values.
     prefix = stored.loc[stored.index < fresh.index[0]]
     return pd.concat([prefix, fresh]).tail(PRICE_WINDOW)
 
@@ -289,12 +289,12 @@ def _cached_history_count(db_path, symbol, session):
     with _db(db_path, readonly=True) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='market_bars'").fetchone():
             return 0
-        rows = db.execute("SELECT open,high,low FROM market_bars WHERE symbol=? AND day<=? "
+        rows = db.execute("SELECT close,volume FROM market_bars WHERE symbol=? AND day<=? "
                           "ORDER BY day DESC LIMIT ?",
                           (symbol, session.isoformat(), PRICE_WINDOW)).fetchall()
     count = 0
     for row in rows:
-        if any(row[column] is None for column in ("open", "high", "low")):
+        if row["close"] is None or row["volume"] is None:
             break
         count += 1
     return count
@@ -473,8 +473,8 @@ def _download_results(symbols, session, download, *, db_path, published_rows):
                 try:
                     # Retry the provider for full history before considering the stored prefix.
                     published = published_rows.get(symbol, {})
-                    # Only extend with a stored prefix when that prefix already
-                    # contains complete OHLC bars suitable for detail charts.
+                    # Close/volume history supports indicators even when older
+                    # chart OHLC fields have not yet been backfilled.
                     published_count = min(int(published.get("bar_count") or PRICE_WINDOW),
                                            cached_counts.get(symbol, 0))
                     symbol_data = _symbol_frame(frame, symbol, len(batch))
@@ -697,6 +697,9 @@ def read_scan(db_path, group="all", as_of=None):
     for key, label in GROUP_LABELS.items():
         summaries.setdefault(key, dict(label=label, count=0, target_count=0, missing_count=0))
     symbols = list(membership) if group == "all" else groups.get(group, [])
+    checked = confirmation is not None and confirmation["pending"] is not None
+    pending = set(json.loads(confirmation["pending"])) if checked else set()
+    confirmation_exhausted = bool(checked and pending and confirmation_attempts >= 1 + MAX_CONFIRMATION_RETRIES)
     rows, missing = [], []
     for symbol in symbols:
         ranks = membership[symbol]
@@ -706,21 +709,39 @@ def read_scan(db_path, group="all", as_of=None):
                 row["data_status"] = "資料缺漏"
                 row["missing_reason"] = missing_reasons[symbol]
             rows.append(row)
-        if symbol not in results or symbol in missing_reasons:
-            reason = missing_reasons.get(symbol, "尚未有此交易日的掃描行情。")
-            missing.append(dict(symbol=symbol, reason=reason, groups=list(ranks), group_ranks=ranks))
+            if symbol in missing_reasons:
+                if symbol in pending and confirmation_exhausted:
+                    reason = f"待複核：已重試 {MAX_CONFIRMATION_RETRIES} 次，仍未取得最新行情；目前顯示 {row['date']} 資料"
+                else:
+                    reason = f"資料缺漏：{missing_reasons[symbol]}"
+                kind = "data"
+            elif symbol in pending:
+                reason = (f"待複核：已重試 {MAX_CONFIRMATION_RETRIES} 次，仍未取得最新行情"
+                          if confirmation_exhausted else "複核中：等待重新取得行情")
+                kind = "review"
+            elif row.get("indicator_status"):
+                reason = f"指標未計算：{row['indicator_status']}"
+                kind = "indicator"
+            else:
+                continue
+        else:
+            reason = (f"待複核：已重試 {MAX_CONFIRMATION_RETRIES} 次，仍未取得行情"
+                      if symbol in pending and confirmation_exhausted else
+                      ("複核中：等待重新取得行情" if symbol in pending else
+                       f"資料缺漏：{missing_reasons.get(symbol, '尚未有此交易日的掃描行情。')}"))
+            kind = "data" if symbol not in pending else "review"
+        missing.append(dict(symbol=symbol, reason=reason, kind=kind,
+                            groups=list(ranks), group_ranks=ranks))
     if group == "all":
         rows.sort(key=lambda row: (-row["avg_dollar_volume"], row["symbol"]))
-    checked = confirmation is not None and confirmation["pending"] is not None
-    pending = set(json.loads(confirmation["pending"])) if checked else membership.keys()
     awaiting = [s for s in symbols if s in pending]
-    confirmation_exhausted = bool(checked and pending and confirmation_attempts >= 1 + MAX_CONFIRMATION_RETRIES)
     return dict(status="complete", group=group, group_label=GROUP_LABELS.get(group, "全部"), groups=summaries,
                 as_of=saved["session_date"], published_at=saved["published_at"], latest_attempt=latest_attempt,
                 phase="confirmation" if checked else "preliminary", confirmation_pending=awaiting,
                 confirmation_pending_count=len(awaiting),
                 confirmation_exhausted=confirmation_exhausted,
-                target_count=len(symbols), count=len(rows), missing_count=len(missing), missing=missing, rows=rows,
+                target_count=len(symbols), count=len(rows), missing_count=sum(item["kind"] == "data" for item in missing),
+                missing=missing, rows=rows,
                 volume_threshold=1.5, volume_window=VOLUME_WINDOW,
                 volume_baseline_window=VOLUME_BASELINE_WINDOW,
                 price_window=PRICE_WINDOW, event_window=EVENT_WINDOW)
