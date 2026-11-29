@@ -230,24 +230,27 @@ def _stored_price_history(symbol, session, *, require_ohlc=False):
             "WHERE symbol=? AND day<=? ORDER BY day DESC LIMIT ?",
             (symbol, session.isoformat(), market_scan_store.PRICE_WINDOW),
         ).fetchall()
-    if not rows or rows[0]["day"] != session.isoformat():
+    if not rows:
         return None
     values = [dict(row) for row in reversed(rows)]
     frame = pd.DataFrame(values).set_index("day")
     frame.index = pd.to_datetime(frame.index)
     frame = frame.rename(columns={name: name.title() for name in ("open", "high", "low", "close", "volume")})
-    if len(frame) < market_scan_store.MINIMUM_PRICE_BARS:
+    frame = frame.dropna(subset=["Close", "Volume"])
+    if frame.empty:
         return None
-    required = ["Close", "Volume"] + (["Open", "High", "Low"] if require_ohlc else [])
-    if frame[required].isna().any().any():
-        return None
+    if require_ohlc:
+        price_fields = ["Open", "High", "Low"]
+        frame["OHLCMissing"] = frame[price_fields].isna().any(axis=1)
+        for name in price_fields:
+            frame[name] = frame[name].fillna(frame["Close"])
     return frame
 
 
 def _stored_macd_history(symbol, session):
     """Calculate MACD from daily bars already saved by a scheduled scan."""
     frame = _stored_price_history(symbol, session)
-    if frame is None:
+    if frame is None or len(frame) < market_scan_store.MINIMUM_PRICE_BARS:
         return None
     close = frame["Close"].astype("float64")
     macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
@@ -584,24 +587,35 @@ def stock_detail(symbol):
             raise ValueError("資料庫尚無此股票完整的日線資料；等待初掃／複核保存後即可查看。")
         frame = frame.loc[:session.isoformat()].dropna(subset=["Close"]).copy()
         close = frame["Close"]
-        macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
-        signal = macd.ewm(span=9, adjust=False).mean()
-        qualifying_macd = macd.tail(market_scan_store.MACD_CROSS_WINDOW)
-        qualifying_signal = signal.tail(market_scan_store.MACD_CROSS_WINDOW)
-        qualifying_crosses = market_scan_store.qualifying_macd_crosses(qualifying_macd, qualifying_signal)
-        qualifying_cross_dates = {
-            kind: {qualifying_macd.index[index].date().isoformat() for index in indexes}
-            for kind, indexes in qualifying_crosses.items()
-        }
-        for window in (5, 20, 60, 120):
-            frame[f"MA{window}"] = close.rolling(window).mean()
+        indicator_ready = len(frame) >= market_scan_store.MINIMUM_PRICE_BARS
+        volume_indicator_ready = len(frame) >= market_scan_store.MINIMUM_VOLUME_BARS
+        if indicator_ready:
+            macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
+            signal = macd.ewm(span=9, adjust=False).mean()
+            qualifying_macd = macd.tail(market_scan_store.MACD_CROSS_WINDOW)
+            qualifying_signal = signal.tail(market_scan_store.MACD_CROSS_WINDOW)
+            qualifying_crosses = market_scan_store.qualifying_macd_crosses(qualifying_macd, qualifying_signal)
+            qualifying_cross_dates = {
+                kind: {qualifying_macd.index[index].date().isoformat() for index in indexes}
+                for kind, indexes in qualifying_crosses.items()
+            }
+            for window in (5, 20, 60, 120):
+                frame[f"MA{window}"] = close.rolling(window).mean()
+        else:
+            macd = signal = pd.Series(float("nan"), index=close.index)
+            qualifying_cross_dates = {"golden": set(), "death": set()}
+            for window in (5, 20, 60, 120):
+                frame[f"MA{window}"] = float("nan")
         frame = frame.tail(240).copy()
         frame["MACD"] = macd.reindex(frame.index)
         frame["Signal"] = signal.reindex(frame.index)
         frame["Histogram"] = frame["MACD"] - frame["Signal"]
         points = [{"date": idx.date().isoformat(), "open": float(row["Open"]), "high": float(row["High"]),
             "low": float(row["Low"]), "close": float(row["Close"]), "volume": float(row["Volume"]),
-            "macd": float(row["MACD"]), "signal": float(row["Signal"]), "histogram": float(row["Histogram"]),
+            "macd": float(row["MACD"]) if pd.notna(row["MACD"]) else None,
+            "signal": float(row["Signal"]) if pd.notna(row["Signal"]) else None,
+            "histogram": float(row["Histogram"]) if pd.notna(row["Histogram"]) else None,
+            "ohlc_estimated": bool(row.get("OHLCMissing", False)),
             "ma5": float(row["MA5"]) if pd.notna(row["MA5"]) else None,
             "ma20": float(row["MA20"]) if pd.notna(row["MA20"]) else None,
             "ma60": float(row["MA60"]) if pd.notna(row["MA60"]) else None,
@@ -614,11 +628,13 @@ def stock_detail(symbol):
                 events.append({"kind": "golden", "label": "黃金交叉", "date": b["date"]})
             if b["date"] in qualifying_cross_dates["death"]:
                 events.append({"kind": "death", "label": "死亡交叉", "date": b["date"]})
-            if a["macd"] <= 0 < b["macd"]:
+            if indicator_ready and a["macd"] <= 0 < b["macd"]:
                 events.append({"kind": "positive", "label": "MACD 負轉正", "date": b["date"]})
-            if a["macd"] >= 0 > b["macd"]:
+            if indicator_ready and a["macd"] >= 0 > b["macd"]:
                 events.append({"kind": "negative", "label": "MACD 正轉負", "date": b["date"]})
-        result = {"symbol": symbol, "date": points[-1]["date"] if points else "", "points": points, "events": list(reversed(events))}
+        result = {"symbol": symbol, "date": points[-1]["date"] if points else "", "points": points,
+                  "events": list(reversed(events)), "bar_count": len(frame),
+                  "indicator_ready": indicator_ready, "volume_indicator_ready": volume_indicator_ready}
         return jsonify(result)
     except Exception as exc:
         if isinstance(exc, ValueError) and str(exc).startswith("資料庫尚無此股票"):
