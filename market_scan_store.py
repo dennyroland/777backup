@@ -780,25 +780,15 @@ def read_scan(db_path, group="all", as_of=None):
                 row["missing_reason"] = missing_reasons[symbol]
             rows.append(row)
             if symbol in missing_reasons:
-                if symbol in pending and confirmation_exhausted:
-                    reason = f"待複核：已重試 {MAX_CONFIRMATION_RETRIES} 次，仍未取得最新行情；目前顯示 {row['date']} 資料"
-                else:
-                    reason = f"資料缺漏：{missing_reasons[symbol]}"
+                reason = "覆核失敗" if symbol in pending and confirmation_exhausted else "資料缺漏"
                 kind = "data"
             elif symbol in pending:
-                reason = (f"待複核：已重試 {MAX_CONFIRMATION_RETRIES} 次，仍未取得最新行情"
-                          if confirmation_exhausted else "複核中：等待重新取得行情")
+                reason = "覆核失敗" if confirmation_exhausted else "資料缺漏"
                 kind = "review"
-            elif row.get("indicator_status"):
-                reason = f"指標未計算：{row['indicator_status']}"
-                kind = "indicator"
             else:
                 continue
         else:
-            reason = (f"待複核：已重試 {MAX_CONFIRMATION_RETRIES} 次，仍未取得行情"
-                      if symbol in pending and confirmation_exhausted else
-                      ("複核中：等待重新取得行情" if symbol in pending else
-                       f"資料缺漏：{missing_reasons.get(symbol, '尚未有此交易日的掃描行情。')}"))
+            reason = "覆核失敗" if symbol in pending and confirmation_exhausted else "資料缺漏"
             kind = "data" if symbol not in pending else "review"
         missing.append(dict(symbol=symbol, reason=reason, kind=kind,
                             groups=list(ranks), group_ranks=ranks))
