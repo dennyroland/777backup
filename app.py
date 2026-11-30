@@ -149,8 +149,12 @@ if PUBLIC_SHARED:
             phase = "price_history"
             MARKET_SNAPSHOT_SYNC_STATUS.update(state="syncing_price_history", market=market_result)
             bars_result = sync_market_bars(source, DB_PATH)
+            phase = "signal_definitions"
+            MARKET_SNAPSHOT_SYNC_STATUS.update(state="recomputing_signals", bars=bars_result)
+            signal_result = market_scan_store.recompute_latest_snapshot_signals(DB_PATH)
             MARKET_SNAPSHOT_SYNC_STATUS.clear()
-            MARKET_SNAPSHOT_SYNC_STATUS.update(state="complete", market=market_result, bars=bars_result)
+            MARKET_SNAPSHOT_SYNC_STATUS.update(state="complete", market=market_result,
+                                               bars=bars_result, signals=signal_result)
             app.logger.info("Release market snapshot sync: %s", MARKET_SNAPSHOT_SYNC_STATUS)
         except Exception as exc:
             MARKET_SNAPSHOT_SYNC_STATUS.clear()

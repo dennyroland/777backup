@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from datetime import date, timedelta
@@ -6,7 +7,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from market_scan_store import _calculate, _db, _download_results, init_schema, volume_spike_date
+from market_scan_store import (
+    _calculate,
+    _db,
+    _download_results,
+    init_schema,
+    recompute_latest_snapshot_signals,
+    volume_spike_date,
+)
 
 
 class ScanHistoryFallbackTests(unittest.TestCase):
@@ -31,6 +39,37 @@ class ScanHistoryFallbackTests(unittest.TestCase):
         self.assertEqual(row["positive"], dates[100].date().isoformat())
         self.assertLess(row["macd"], 0)
         self.assertEqual(row["negative"], "")
+
+    def test_latest_snapshot_migration_replaces_old_black_line_transition(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "portfolio.sqlite3"
+            dates = pd.bdate_range(end="2026-11-27", periods=104)
+            dates = dates[dates.date != date(2026, 11, 26)][-103:]
+            close = np.r_[np.linspace(100, 50, 100), np.linspace(50, 60, 3)]
+            with _db(db_path) as db:
+                init_schema(db)
+                db.executemany(
+                    "INSERT INTO market_bars(symbol,day,close,volume) VALUES(?,?,?,?)",
+                    [("TEST", day.date().isoformat(), float(value), 1000.0)
+                     for day, value in zip(dates, close)],
+                )
+                db.execute(
+                    "INSERT INTO daily_market_scans(session_date,published_at,members,results,missing) "
+                    "VALUES(?,?,?,?,?)",
+                    ("2026-11-27", "before", '{"all":["TEST"]}',
+                     '{"TEST":{"symbol":"TEST","date":"2026-11-27","positive":"2026-11-27"}}', "{}"),
+                )
+
+            result = recompute_latest_snapshot_signals(db_path)
+            with _db(db_path, readonly=True) as db:
+                saved = json.loads(db.execute(
+                    "SELECT results FROM daily_market_scans WHERE session_date='2026-11-27'"
+                ).fetchone()["results"])["TEST"]
+
+            self.assertTrue(result["migrated"])
+            self.assertEqual(saved["positive"], dates[100].date().isoformat())
+            self.assertLess(saved["macd"], 0)
+            self.assertFalse(recompute_latest_snapshot_signals(db_path)["migrated"])
 
     def test_short_mismatched_yahoo_history_retries_full_window(self):
         with tempfile.TemporaryDirectory() as directory:

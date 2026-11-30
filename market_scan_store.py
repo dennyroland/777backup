@@ -24,6 +24,7 @@ VOLUME_WINDOW = 5
 VOLUME_BASELINE_WINDOW = 60
 MINIMUM_PRICE_BARS = 35
 MINIMUM_VOLUME_BARS = VOLUME_WINDOW + VOLUME_BASELINE_WINDOW
+SIGNAL_DEFINITION_MIGRATION = "histogram-zero-volume-trim-v2"
 MAX_CONFIRMATION_RETRIES = 3
 RETRY_INTERVAL = timedelta(hours=1)
 
@@ -89,6 +90,8 @@ def init_schema(db):
     db.execute("""CREATE TABLE IF NOT EXISTS market_bars (
         symbol TEXT NOT NULL, day TEXT NOT NULL, close REAL NOT NULL, volume REAL NOT NULL,
         PRIMARY KEY(symbol,day))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS market_scan_migrations (
+        migration_key TEXT PRIMARY KEY, applied_at TEXT NOT NULL)""")
     # Keep old market snapshots readable while adding the OHLC required for
     # database-backed candlestick charts.
     bar_columns = {row[1] for row in db.execute("PRAGMA table_info(market_bars)")}
@@ -487,6 +490,58 @@ def _calculate(symbol, frame, session, *, db_path=None, published_count=0):
                 for column in ("Open", "High", "Low")]
         bars.append((symbol, index.date().isoformat(), *ohlc, float(values["Close"]), float(turnover)))
     return row, bars
+
+
+def recompute_latest_snapshot_signals(db_path):
+    """Migrate the current published summary to the active signal definitions once."""
+    with _db(db_path) as db:
+        init_schema(db)
+    with _db(db_path, readonly=True) as db:
+        if db.execute("SELECT 1 FROM market_scan_migrations WHERE migration_key=?",
+                      (SIGNAL_DEFINITION_MIGRATION,)).fetchone():
+            return {"migrated": False, "reason": "already applied", "updated": 0}
+        saved = db.execute("SELECT session_date,published_at,results FROM daily_market_scans "
+                           "ORDER BY session_date DESC LIMIT 1").fetchone()
+        if not saved:
+            return {"migrated": False, "reason": "no published scan", "updated": 0}
+        session = date.fromisoformat(saved["session_date"])
+        results = json.loads(saved["results"])
+        updated = 0
+        for symbol, previous in list(results.items()):
+            records = db.execute(
+                "SELECT day,open,high,low,close,volume FROM market_bars "
+                "WHERE symbol=? AND day<=? ORDER BY day DESC LIMIT ?",
+                (symbol, session.isoformat(), PRICE_WINDOW),
+            ).fetchall()
+            if not records:
+                continue
+            frame = pd.DataFrame.from_records(
+                [tuple(record) for record in reversed(records)],
+                columns=["day", "Open", "High", "Low", "Close", "Volume"],
+            ).set_index("day")
+            frame.index = pd.to_datetime(frame.index)
+            try:
+                current, _ = _calculate(symbol, frame, session)
+            except (TypeError, ValueError):
+                continue
+            for key, value in previous.items():
+                current.setdefault(key, value)
+            if current != previous:
+                results[symbol] = current
+                updated += 1
+
+    with _db(db_path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        current = db.execute("SELECT session_date,published_at FROM daily_market_scans "
+                             "ORDER BY session_date DESC LIMIT 1").fetchone()
+        if (not current or current["session_date"] != saved["session_date"]
+                or current["published_at"] != saved["published_at"]):
+            return {"migrated": False, "reason": "scan changed during migration", "updated": 0}
+        db.execute("UPDATE daily_market_scans SET published_at=?,results=? WHERE session_date=?",
+                   (_now(), json.dumps(results, allow_nan=False), session.isoformat()))
+        db.execute("INSERT INTO market_scan_migrations(migration_key,applied_at) VALUES(?,?)",
+                   (SIGNAL_DEFINITION_MIGRATION, _now()))
+    return {"migrated": True, "as_of": session.isoformat(), "updated": updated}
 
 def _download_results(symbols, session, download, *, db_path, published_rows):
     rows, bars, missing, invalid = {}, [], {}, {}
