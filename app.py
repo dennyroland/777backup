@@ -140,29 +140,54 @@ if PUBLIC_SHARED:
     MARKET_SNAPSHOT_SYNC_STATUS = {"state": "starting"}
 
     def _sync_release_market_snapshot():
-        phase = "load_snapshot"
+        phase = "check_full_refresh"
+        scan_guard = None
         try:
-            from scripts.sync_market_snapshot import sync, sync_market_bars
+            from scripts.sync_market_snapshot import sync
             source = ROOT / "data" / "market_snapshot.sqlite"
-            phase = "market_tables"
-            MARKET_SNAPSHOT_SYNC_STATUS.update(state="syncing_market_tables")
-            market_result = sync(source, DB_PATH, include_bars=False)
-            phase = "price_history"
-            MARKET_SNAPSHOT_SYNC_STATUS.update(state="syncing_price_history", market=market_result)
-            bars_result = sync_market_bars(source, DB_PATH)
+            with connect() as db:
+                applied = db.execute("SELECT 1 FROM market_scan_migrations WHERE migration_key=?",
+                                     (market_scan_store.MARKET_DATA_REFRESH_MIGRATION,)).fetchone()
+            if applied:
+                MARKET_SNAPSHOT_SYNC_STATUS.clear()
+                MARKET_SNAPSHOT_SYNC_STATUS.update(state="complete", imported=False,
+                                                   reason="validated full refresh already applied")
+                return
+            phase = "install_validated_full_refresh"
+            MARKET_SNAPSHOT_SYNC_STATUS.update(state="installing_validated_full_refresh")
+            lock_path = str(Path(DB_PATH).resolve()) + ".scan-lock"
+            for _ in range(60):
+                try:
+                    scan_guard = sqlite3.connect(lock_path, timeout=0)
+                    scan_guard.execute("BEGIN EXCLUSIVE")
+                    break
+                except sqlite3.OperationalError:
+                    if scan_guard is not None:
+                        scan_guard.close()
+                        scan_guard = None
+                    MARKET_SNAPSHOT_SYNC_STATUS.update(state="waiting_for_market_scan")
+                    time.sleep(5)
+            if scan_guard is None:
+                raise TimeoutError("市場掃描仍在執行，暫不替換資料庫。")
+            market_result = sync(source, DB_PATH, include_bars=True, force=True)
             market_scan_store.remove_permanently_excluded_symbols(DB_PATH)
-            phase = "signal_definitions"
-            MARKET_SNAPSHOT_SYNC_STATUS.update(state="recomputing_signals", bars=bars_result)
-            signal_result = market_scan_store.recompute_latest_snapshot_signals(DB_PATH)
+            with connect() as db:
+                db.execute("INSERT OR REPLACE INTO market_scan_migrations(migration_key,applied_at) VALUES(?,?)",
+                           (market_scan_store.MARKET_DATA_REFRESH_MIGRATION,
+                            datetime.now(timezone.utc).isoformat(timespec="seconds")))
+            scan_guard.commit()
             MARKET_SNAPSHOT_SYNC_STATUS.clear()
             MARKET_SNAPSHOT_SYNC_STATUS.update(state="complete", market=market_result,
-                                               bars=bars_result, signals=signal_result)
+                                               full_refresh_applied=True)
             app.logger.info("Release market snapshot sync: %s", MARKET_SNAPSHOT_SYNC_STATUS)
         except Exception as exc:
             MARKET_SNAPSHOT_SYNC_STATUS.clear()
             MARKET_SNAPSHOT_SYNC_STATUS.update(state="failed", phase=phase,
                                                error_type=type(exc).__name__, message=str(exc)[:200])
             app.logger.exception("Release market snapshot sync failed")
+        finally:
+            if scan_guard is not None:
+                scan_guard.close()
 
     threading.Thread(target=_sync_release_market_snapshot, name="market-snapshot-sync", daemon=True).start()
 else:

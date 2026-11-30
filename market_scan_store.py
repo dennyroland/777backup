@@ -25,6 +25,7 @@ VOLUME_BASELINE_WINDOW = 60
 MINIMUM_PRICE_BARS = 35
 MINIMUM_VOLUME_BARS = VOLUME_WINDOW + VOLUME_BASELINE_WINDOW
 SIGNAL_DEFINITION_MIGRATION = "histogram-zero-volume-trim-v2"
+MARKET_DATA_REFRESH_MIGRATION = "authoritative-yahoo-rebuild-2026-11-30-v1"
 MAX_CONFIRMATION_RETRIES = 3
 RETRY_INTERVAL = timedelta(hours=1)
 PERMANENTLY_EXCLUDED_SYMBOLS = frozenset({"POWB", "SVA"})
@@ -82,7 +83,11 @@ def init_schema(db):
     db.execute("""CREATE TABLE IF NOT EXISTS market_scan_attempts (
         id INTEGER PRIMARY KEY, session_date TEXT NOT NULL, started_at TEXT NOT NULL,
         finished_at TEXT, status TEXT NOT NULL, target_count INTEGER NOT NULL DEFAULT 0,
-        result_count INTEGER NOT NULL DEFAULT 0, error TEXT, missing TEXT NOT NULL DEFAULT '{}')""")
+        result_count INTEGER NOT NULL DEFAULT 0, error TEXT, missing TEXT NOT NULL DEFAULT '{}',
+        corrected_bars INTEGER NOT NULL DEFAULT 0)""")
+    attempt_columns = {row[1] for row in db.execute("PRAGMA table_info(market_scan_attempts)")}
+    if "corrected_bars" not in attempt_columns:
+        db.execute("ALTER TABLE market_scan_attempts ADD COLUMN corrected_bars INTEGER NOT NULL DEFAULT 0")
     # NULL pending means a confirmation has started but none has been published yet.
     db.execute("""CREATE TABLE IF NOT EXISTS market_scan_confirmations (
         session_date TEXT PRIMARY KEY, first_attempt_id INTEGER NOT NULL, pending TEXT)""")
@@ -589,22 +594,26 @@ def recompute_latest_snapshot_signals(db_path):
                    (SIGNAL_DEFINITION_MIGRATION, _now()))
     return {"migrated": True, "as_of": session.isoformat(), "updated": updated}
 
-def _download_results(symbols, session, download, *, db_path, published_rows):
+def _download_results(symbols, session, download, *, db_path, published_rows, phase="preliminary"):
     rows, bars, missing, invalid = {}, [], {}, {}
     pending = list(symbols)
     cached_counts = {symbol: _cached_history_count(db_path, symbol, session) for symbol in pending}
+    update_dates = ({session.isoformat()} if phase == "preliminary"
+                    else _confirmation_session_dates(session))
+    source_start = min(update_dates)
     for size in (40, 12, 1):
         # A provider-wide outage should not trigger hundreds of single-name requests.
         if not pending or (size == 1 and len(pending) > 32):
             break
         for start in range(0, len(pending), size):
             batch = pending[start:start + size]
-            # Reuse the 200-bar SQLite history on routine daily scans. Newly added
-            # symbols still get a long initial download so their indicators warm up.
-            history_days = 45 if all(cached_counts.get(symbol, 0) >= PRICE_WINDOW for symbol in batch) else 390
+            # Existing symbols fetch only the mutable session window. New symbols
+            # get one full initial history; previously saved dates stay frozen.
+            initial_history = any(cached_counts.get(symbol, 0) == 0 for symbol in batch)
+            source_start_for_batch = (session - timedelta(days=390)).isoformat() if initial_history else source_start
             download_failed = False
             try:
-                frame = download(batch, start=(session - timedelta(days=history_days)).isoformat(),
+                frame = download(batch, start=source_start_for_batch,
                                  end=(session + timedelta(days=1)).isoformat(), interval="1d", auto_adjust=True,
                                  group_by="ticker", threads=4, progress=False, timeout=25, multi_level_index=True)
             except Exception:
@@ -612,56 +621,26 @@ def _download_results(symbols, session, download, *, db_path, published_rows):
                 download_failed = True
             for symbol in batch:
                 try:
-                    # Retry the provider for full history before considering the stored prefix.
-                    published = published_rows.get(symbol, {})
-                    # Close/volume history supports indicators even when older
-                    # chart OHLC fields have not yet been backfilled.
-                    # The published bar_count may itself come from the prior
-                    # insufficient-history bug. Trust verified close/volume bars
-                    # in SQLite, then let the overlap check validate the prefix.
                     published_count = cached_counts.get(symbol, 0)
-                    symbol_data = _symbol_frame(frame, symbol, len(batch))
-                    missing_from_response = symbol_data is None or symbol_data.empty
-                    history_fallback_failed = False
-                    if missing_from_response:
-                        symbol_data = _cached_frame(db_path, symbol, session)
-                    elif published_count >= MINIMUM_PRICE_BARS:
-                        target_count = min(published_count, PRICE_WINDOW)
-                        if _valid_history_count(symbol_data) < target_count:
-                            extended = _extend_confirmed_history(
-                                db_path, symbol, symbol_data, published_count, session)
-                            if len(extended) >= target_count:
-                                symbol_data = extended
-                            else:
-                                # Auto-adjusted historical prices can change after corporate
-                                # actions, so a short response may no longer match the cached
-                                # suffix. Never calculate indicators from that partial series:
-                                # retry one ticker with enough history to rebuild a consistent
-                                # 200-session window.
-                                try:
-                                    full = download(
-                                        [symbol],
-                                        start=(session - timedelta(days=390)).isoformat(),
-                                        end=(session + timedelta(days=1)).isoformat(),
-                                        interval="1d", auto_adjust=True, group_by="ticker",
-                                        threads=1, progress=False, timeout=25,
-                                        multi_level_index=True)
-                                    full_data = _symbol_frame(full, symbol, 1)
-                                    full_count = _valid_history_count(full_data)
-                                    if full_count >= target_count:
-                                        full_data = _extend_confirmed_history(
-                                            db_path, symbol, full_data, published_count, session)
-                                        if len(full_data) >= target_count:
-                                            symbol_data = full_data
-                                        else:
-                                            symbol_data = _cached_frame(db_path, symbol, session)
-                                            history_fallback_failed = True
-                                    else:
-                                        symbol_data = _cached_frame(db_path, symbol, session)
-                                        history_fallback_failed = True
-                                except Exception:
-                                    symbol_data = _cached_frame(db_path, symbol, session)
-                                    history_fallback_failed = True
+                    source = _symbol_frame(frame, symbol, len(batch))
+                    missing_from_response = source is None or source.empty
+                    cached = _cached_frame(db_path, symbol, session)
+                    if source is not None and not source.empty:
+                        source = source.copy()
+                        source_index = pd.DatetimeIndex(source.index)
+                        if source_index.tz is not None:
+                            source_index = source_index.tz_localize(None)
+                        source.index = source_index.normalize()
+                        source = source[~source.index.duplicated(keep="last")].sort_index()
+                    if cached is None or cached.empty:
+                        symbol_data = source
+                    elif missing_from_response:
+                        symbol_data = cached
+                    else:
+                        incoming = source.loc[source.index.map(lambda value: value.date().isoformat()).isin(update_dates)]
+                        replaced_dates = incoming.index
+                        symbol_data = pd.concat([cached.loc[~cached.index.isin(replaced_dates)], incoming])
+                        symbol_data = symbol_data[~symbol_data.index.duplicated(keep="last")].sort_index().tail(PRICE_WINDOW)
                     row, history = _calculate(symbol, symbol_data, session,
                                               db_path=db_path, published_count=published_count)
                 except ValueError as exc:
@@ -671,9 +650,7 @@ def _download_results(symbols, session, download, *, db_path, published_rows):
                 else:
                     rows[symbol] = row
                     bars.extend(history)
-                    if history_fallback_failed:
-                        missing[symbol] = f"Yahoo短日線與既有歷史無法核對，暫用資料庫 {row['date']} 資料"
-                    elif download_failed or missing_from_response:
+                    if download_failed or missing_from_response:
                         missing[symbol] = (f"網路連線問題，暫用 {row['date']} 資料庫行情" if download_failed
                                            else f"Yahoo未提供該代號行情，暫用 {row['date']} 資料庫行情")
                     elif row.get("data_status"):
@@ -709,6 +686,27 @@ def run_scan(db_path, session_date, *, phase="preliminary", load_universe=None, 
                 raise
             raise ScanUnavailable("已有掃描正在執行。") from exc
         return _run_locked(db_path, session_date, phase, load_universe, download or yf.download)
+
+
+def _confirmation_session_dates(session):
+    """The confirmation may replace data only in the latest five XNYS sessions."""
+    import exchange_calendars as xcals
+
+    calendar = xcals.get_calendar("XNYS")
+    sessions = calendar.sessions_in_range(
+        pd.Timestamp(session - timedelta(days=14)), pd.Timestamp(session))
+    return {stamp.date().isoformat() for stamp in sessions[-5:]}
+
+
+def _count_changed_bars(db, bars):
+    changed = 0
+    for symbol, day, open_, high, low, close, volume in bars:
+        old = db.execute("SELECT open,high,low,close,volume FROM market_bars WHERE symbol=? AND day=?",
+                         (symbol, day)).fetchone()
+        if old is not None and tuple(old) != (open_, high, low, close, volume):
+            changed += 1
+    return changed
+
 
 def _run_locked(db_path, session, phase, loader, download):
     day = session.isoformat()
@@ -751,6 +749,8 @@ def _run_locked(db_path, session, phase, loader, download):
         targets = [symbol for symbol in targets if symbol not in invalid_symbols]
         groups = {key: [symbol for symbol in symbols if symbol not in invalid_symbols]
                   for key, symbols in groups.items()}
+        with _db(db_path, readonly=True) as db:
+            existing_symbols = {row[0] for row in db.execute("SELECT DISTINCT symbol FROM market_bars")}
         with _db(db_path) as db:
             db.execute("UPDATE market_scan_attempts SET target_count=?, result_count=? WHERE id=?",
                        (len(targets), len(rows), attempt))
@@ -759,7 +759,8 @@ def _run_locked(db_path, session, phase, loader, download):
         else:
             requested = [s for s in targets if s not in rows]
         fresh, bars, missing, invalid = _download_results(requested, session, download, db_path=db_path,
-                                                          published_rows=rows if phase == "confirmation" else {})
+                                                          published_rows=rows if phase == "confirmation" else {},
+                                                          phase=phase)
         _purge_invalid_symbols(db_path, invalid)
         for symbol in invalid:
             rows.pop(symbol, None)
@@ -767,6 +768,10 @@ def _run_locked(db_path, session, phase, loader, download):
         targets = [symbol for symbol in targets if symbol not in invalid]
         groups = {key: [symbol for symbol in symbols if symbol not in invalid]
                   for key, symbols in groups.items()}
+        update_days = {session.isoformat()} if phase == "preliminary" else _confirmation_session_dates(session)
+        # New symbols need one full initial history. Existing symbols are immutable
+        # outside the current session and the five-session confirmation window.
+        bars = [bar for bar in bars if bar[0] not in existing_symbols or bar[1] in update_days]
         if phase == "confirmation" and not fresh and saved:
             # Keep the already-published preliminary snapshot visible and retry
             # the confirmation later. A provider miss for one or every symbol
@@ -785,6 +790,7 @@ def _run_locked(db_path, session, phase, loader, download):
         finished = _now()
         unavailable = dict(missing)
         with _db(db_path) as db:
+            corrected_bars = _count_changed_bars(db, bars) if phase == "confirmation" else 0
             db.executemany("""INSERT INTO market_bars(symbol,day,open,high,low,close,volume)
                             VALUES(?,?,?,?,?,?,?)
                             ON CONFLICT(symbol,day) DO UPDATE SET open=excluded.open,high=excluded.high,
@@ -802,10 +808,13 @@ def _run_locked(db_path, session, phase, loader, download):
                            (json.dumps(retry_symbols), day))
             db.execute("""UPDATE market_scan_attempts SET status='complete',finished_at=?,result_count=?,missing=?
                         WHERE id=?""", (finished, len(rows), json.dumps(missing), attempt))
+            db.execute("UPDATE market_scan_attempts SET corrected_bars=? WHERE id=?",
+                       (corrected_bars, attempt))
         if phase == "confirmation":
             confirm_sheet_lists(db_path, finished)
         return dict(status="complete", phase=phase, as_of=day, count=len(rows), target_count=len(targets),
-                    missing_count=len(unavailable), confirmation_pending_count=len(retry_symbols) if phase == "confirmation" else None)
+                    missing_count=len(unavailable), confirmation_pending_count=len(retry_symbols) if phase == "confirmation" else None,
+                    corrected_bars=corrected_bars if phase == "confirmation" else 0)
     except Exception as exc:
         message = str(exc) if isinstance(exc, ScanUnavailable) else "掃描未完成，請查看排程紀錄。"
         with _db(db_path) as db:
@@ -892,7 +901,7 @@ def read_scan(db_path, group="all", as_of=None):
             as_of = date.fromisoformat(as_of).isoformat()
         except ValueError:
             raise ValueError("資料日期須為 YYYY-MM-DD。") from None
-    _repair_persisted_indicator_rows(db_path, as_of)
+    # Published snapshots are immutable when read; repair/rebuild is an explicit operation.
     with _db(db_path, readonly=True) as db:
         db.execute("BEGIN")
         if as_of:
@@ -923,6 +932,7 @@ def read_scan(db_path, group="all", as_of=None):
                               phase="confirmation" if confirmation_attempt else "preliminary",
                               started_at=attempt["started_at"], finished_at=attempt["finished_at"],
                               target_count=attempt["target_count"], count=attempt["result_count"],
+                              corrected_bars=attempt["corrected_bars"],
                               error=attempt["error"], missing=json.loads(attempt["missing"]))
     if not saved:
         return dict(status="pending", error="此交易日尚無已發布的掃描結果。", rows=[], latest_attempt=latest_attempt)

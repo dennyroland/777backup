@@ -46,7 +46,7 @@ def should_import(source, destination):
     return True, "same session has a newer, broader publication"
 
 
-def sync(source_path, destination_path, *, include_bars=True):
+def sync(source_path, destination_path, *, include_bars=True, force=False):
     source_path = Path(source_path).resolve()
     destination_path = Path(destination_path).resolve()
     if not source_path.is_file():
@@ -64,7 +64,7 @@ def sync(source_path, destination_path, *, include_bars=True):
         destination = summary(db, "main")
         if source is None:
             return {"imported": False, "reason": "snapshot has no published scans"}
-        import_now, reason = should_import(source, destination)
+        import_now, reason = (True, "operator-approved validated full refresh") if force else should_import(source, destination)
         if not import_now:
             return {"imported": False, "reason": reason, "source": source, "destination": destination}
 
