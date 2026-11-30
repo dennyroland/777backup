@@ -27,6 +27,7 @@ MINIMUM_VOLUME_BARS = VOLUME_WINDOW + VOLUME_BASELINE_WINDOW
 SIGNAL_DEFINITION_MIGRATION = "histogram-zero-volume-trim-v2"
 MAX_CONFIRMATION_RETRIES = 3
 RETRY_INTERVAL = timedelta(hours=1)
+PERMANENTLY_EXCLUDED_SYMBOLS = frozenset({"POWB", "SVA"})
 
 
 class ScanUnavailable(RuntimeError):
@@ -109,12 +110,56 @@ def init_schema(db):
         db.execute("ALTER TABLE market_universe_lists ADD COLUMN confirmed_at TEXT")
 
 
+def remove_permanently_excluded_symbols(db_path):
+    """Purge operator-excluded tickers from every persisted market/user view."""
+    symbols = PERMANENTLY_EXCLUDED_SYMBOLS
+    with _db(db_path) as db:
+        init_schema(db)
+        placeholders = ",".join("?" for _ in symbols)
+        values = tuple(sorted(symbols))
+        for table in ("market_bars", "market_universe_lists", "holdings", "user_holdings", "alerts"):
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                db.execute(f"DELETE FROM {table} WHERE symbol IN ({placeholders})", values)
+        now = _now()
+        db.executemany(
+            "INSERT INTO market_invalid_symbols(symbol,confirmed_at,reason) VALUES(?,?,?) "
+            "ON CONFLICT(symbol) DO UPDATE SET confirmed_at=excluded.confirmed_at,reason=excluded.reason",
+            [(symbol, now, "permanently excluded by operator") for symbol in sorted(symbols)],
+        )
+        for saved in db.execute("SELECT session_date,members,results,missing FROM daily_market_scans").fetchall():
+            members = json.loads(saved["members"])
+            results = json.loads(saved["results"])
+            missing = json.loads(saved["missing"])
+            for key, roster in members.items():
+                members[key] = [symbol for symbol in roster if symbol not in symbols]
+            for symbol in symbols:
+                results.pop(symbol, None)
+                missing.pop(symbol, None)
+            db.execute("UPDATE daily_market_scans SET members=?,results=?,missing=? WHERE session_date=?",
+                       (json.dumps(members), json.dumps(results), json.dumps(missing), saved["session_date"]))
+        for attempt in db.execute("SELECT id,missing FROM market_scan_attempts").fetchall():
+            missing = json.loads(attempt["missing"] or "{}")
+            changed = False
+            for symbol in symbols:
+                changed |= missing.pop(symbol, None) is not None
+            if changed:
+                db.execute("UPDATE market_scan_attempts SET missing=? WHERE id=?",
+                           (json.dumps(missing), attempt["id"]))
+        for confirmation in db.execute("SELECT session_date,pending FROM market_scan_confirmations").fetchall():
+            if confirmation["pending"] is None:
+                continue
+            pending = [symbol for symbol in json.loads(confirmation["pending"]) if symbol not in symbols]
+            db.execute("UPDATE market_scan_confirmations SET pending=? WHERE session_date=?",
+                       (json.dumps(pending), confirmation["session_date"]))
+
+
 def save_sheet_lists(db_path, groups, *, read_at=None):
     """Replace the persisted Google Sheet lists with the scan's roster-read time."""
     updated_at = read_at or _now()
     with _db(db_path) as db:
         init_schema(db)
-        invalid = {row[0] for row in db.execute("SELECT symbol FROM market_invalid_symbols")}
+        invalid = ({row[0] for row in db.execute("SELECT symbol FROM market_invalid_symbols")}
+                   | PERMANENTLY_EXCLUDED_SYMBOLS)
         for list_key in ("sheet", "etf"):
             symbols = [symbol for symbol in groups.get(list_key, []) if symbol not in invalid]
             db.execute("DELETE FROM market_universe_lists WHERE list_key=?", (list_key,))
@@ -223,7 +268,8 @@ def _load_groups(loader):
             symbols = raw[name]
             if not isinstance(symbols, (list, tuple)) or not all(isinstance(s, str) and s for s in symbols):
                 raise ValueError(name)
-            groups[name] = list(dict.fromkeys(symbols))
+            groups[name] = [symbol for symbol in dict.fromkeys(symbols)
+                            if symbol not in PERMANENTLY_EXCLUDED_SYMBOLS]
             if name not in ("sheet", "etf") and not groups[name]:
                 raise ValueError(name)
         return groups
@@ -652,6 +698,7 @@ def run_scan(db_path, session_date, *, phase="preliminary", load_universe=None, 
         raise TypeError("session_date must be a date")
     if phase not in ("preliminary", "confirmation"):
         raise ValueError("未知的掃描階段。")
+    remove_permanently_excluded_symbols(db_path)
     # This lock database has no portfolio data. SQLite releases its lock after a process crash.
     lock_path = str(Path(db_path).resolve()) + ".scan-lock"
     with closing(sqlite3.connect(lock_path, timeout=0)) as lock:
@@ -700,6 +747,7 @@ def _run_locked(db_path, session, phase, loader, download):
         targets = list(dict.fromkeys([*targets, *personal_symbols]))
         with _db(db_path) as db:
             invalid_symbols = {row[0] for row in db.execute("SELECT symbol FROM market_invalid_symbols")}
+        invalid_symbols |= PERMANENTLY_EXCLUDED_SYMBOLS
         targets = [symbol for symbol in targets if symbol not in invalid_symbols]
         groups = {key: [symbol for symbol in symbols if symbol not in invalid_symbols]
                   for key, symbols in groups.items()}

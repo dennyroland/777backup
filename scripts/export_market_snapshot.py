@@ -1,10 +1,14 @@
 """Export a GitHub-safe SQLite snapshot containing only market scan data."""
 
 import sqlite3
+import sys
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import market_scan_store
+
 SOURCE = ROOT / "portfolio.db"
 TARGET = ROOT / "data" / "market_snapshot.sqlite"
 MARKET_TABLES = (
@@ -38,6 +42,7 @@ def export_snapshot():
         for table in MARKET_TABLES:
             if table not in existing:
                 raise RuntimeError(f"Source database is missing required table: {table}")
+        market_scan_store.remove_permanently_excluded_symbols(temporary)
         target.execute("VACUUM")
         integrity = target.execute("PRAGMA integrity_check").fetchone()[0]
         if integrity != "ok":

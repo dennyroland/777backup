@@ -130,6 +130,7 @@ def init_db():
             owner TEXT NOT NULL, symbol TEXT NOT NULL, created_at TEXT NOT NULL,
             PRIMARY KEY(owner, symbol))""")
         market_scan_store.init_schema(db)
+    market_scan_store.remove_permanently_excluded_symbols(DB_PATH)
 
 
 # `flask --app app run` imports the module instead of executing the `__main__`
@@ -149,6 +150,7 @@ if PUBLIC_SHARED:
             phase = "price_history"
             MARKET_SNAPSHOT_SYNC_STATUS.update(state="syncing_price_history", market=market_result)
             bars_result = sync_market_bars(source, DB_PATH)
+            market_scan_store.remove_permanently_excluded_symbols(DB_PATH)
             phase = "signal_definitions"
             MARKET_SNAPSHOT_SYNC_STATUS.update(state="recomputing_signals", bars=bars_result)
             signal_result = market_scan_store.recompute_latest_snapshot_signals(DB_PATH)
@@ -219,6 +221,8 @@ def valid_symbol(value):
     symbol = str(value or "").strip().upper()
     if not symbol or len(symbol) > 20 or not all(c.isalnum() or c in ".-^=" for c in symbol):
         raise ValueError("請輸入有效的美股代號，例如 AAPL 或 BRK-B。")
+    if symbol in market_scan_store.PERMANENTLY_EXCLUDED_SYMBOLS:
+        raise ValueError(f"{symbol} 已永久排除，不再追蹤或掃描。")
     return symbol
 
 
