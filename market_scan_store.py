@@ -25,7 +25,7 @@ VOLUME_BASELINE_WINDOW = 60
 MINIMUM_PRICE_BARS = 35
 MINIMUM_VOLUME_BARS = VOLUME_WINDOW + VOLUME_BASELINE_WINDOW
 SIGNAL_DEFINITION_MIGRATION = "histogram-zero-volume-trim-v2"
-MARKET_DATA_REFRESH_MIGRATION = "authoritative-yahoo-rebuild-2026-11-30-v1"
+MARKET_DATA_REFRESH_MIGRATION = "authoritative-yahoo-rebuild-2026-11-30-v2"
 MAX_CONFIRMATION_RETRIES = 3
 RETRY_INTERVAL = timedelta(hours=1)
 PERMANENTLY_EXCLUDED_SYMBOLS = frozenset({"POWB", "SVA"})
@@ -142,6 +142,14 @@ def remove_permanently_excluded_symbols(db_path):
                 missing.pop(symbol, None)
             db.execute("UPDATE daily_market_scans SET members=?,results=?,missing=? WHERE session_date=?",
                        (json.dumps(members), json.dumps(results), json.dumps(missing), saved["session_date"]))
+            # Completed attempt counters are surfaced beside this published
+            # scan. Keep them aligned with the canonical post-exclusion
+            # snapshot, including databases that had already purged symbols
+            # but retained their pre-purge counters.
+            target_count = len({symbol for roster in members.values() for symbol in roster})
+            db.execute("UPDATE market_scan_attempts SET target_count=?,result_count=? "
+                       "WHERE session_date=? AND status='complete'",
+                       (target_count, len(results), saved["session_date"]))
         for attempt in db.execute("SELECT id,missing FROM market_scan_attempts").fetchall():
             missing = json.loads(attempt["missing"] or "{}")
             changed = False
