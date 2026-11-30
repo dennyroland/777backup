@@ -607,6 +607,9 @@ def stock_detail(symbol):
             for window in (5, 20, 60, 120):
                 frame[f"MA{window}"] = float("nan")
         frame = frame.tail(240).copy()
+        current_volume_spike_date = (market_scan_store.volume_spike_date(
+            frame["Volume"].iloc[-market_scan_store.MINIMUM_VOLUME_BARS:-market_scan_store.VOLUME_WINDOW],
+            frame["Volume"].iloc[-market_scan_store.VOLUME_WINDOW:]) if volume_indicator_ready else "")
         frame["MACD"] = macd.reindex(frame.index)
         frame["Signal"] = signal.reindex(frame.index)
         frame["Histogram"] = frame["MACD"] - frame["Signal"]
@@ -632,9 +635,13 @@ def stock_detail(symbol):
                 events.append({"kind": "positive", "label": "MACD 負轉正", "date": b["date"]})
             if indicator_ready and a["macd"] >= 0 > b["macd"]:
                 events.append({"kind": "negative", "label": "MACD 正轉負", "date": b["date"]})
+        if volume_indicator_ready:
+            events.extend({"kind": "spike", "label": "爆大量", "date": day}
+                          for day in market_scan_store.qualifying_volume_spike_dates(frame["Volume"]))
         result = {"symbol": symbol, "date": points[-1]["date"] if points else "", "points": points,
                   "events": list(reversed(events)), "bar_count": len(frame),
-                  "indicator_ready": indicator_ready, "volume_indicator_ready": volume_indicator_ready}
+                  "indicator_ready": indicator_ready, "volume_indicator_ready": volume_indicator_ready,
+                  "current_volume_spike_date": current_volume_spike_date}
         return jsonify(result)
     except Exception as exc:
         if isinstance(exc, ValueError) and str(exc).startswith("資料庫尚無此股票"):

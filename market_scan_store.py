@@ -46,6 +46,31 @@ def _normalize_recent_signals(events):
     return events
 
 
+def qualifying_volume_spike_dates(volume):
+    """Return dates that were the 5-session peak versus the trimmed prior-60 mean."""
+    values = pd.to_numeric(volume, errors="coerce")
+    required = VOLUME_WINDOW + VOLUME_BASELINE_WINDOW
+    dates = set()
+    for end in range(required - 1, len(values)):
+        baseline = values.iloc[end - required + 1:end - VOLUME_WINDOW + 1]
+        recent = values.iloc[end - VOLUME_WINDOW + 1:end + 1]
+        day = volume_spike_date(baseline, recent)
+        if day:
+            dates.add(day)
+    return sorted(dates)
+
+
+def volume_spike_date(baseline, recent):
+    """Evaluate one latest-five window against the trimmed preceding-60 mean."""
+    if (len(baseline) != VOLUME_BASELINE_WINDOW or len(recent) != VOLUME_WINDOW
+            or baseline.isna().any() or recent.isna().any()):
+        return ""
+    baseline_mean = float(baseline.nlargest(VOLUME_BASELINE_WINDOW - 2).mean())
+    if baseline_mean > 0 and float(recent.max()) > baseline_mean * 1.5:
+        return pd.Timestamp(recent.idxmax()).date().isoformat()
+    return ""
+
+
 def init_schema(db):
     db.execute("""CREATE TABLE IF NOT EXISTS daily_market_scans (
         session_date TEXT PRIMARY KEY, published_at TEXT NOT NULL, members TEXT NOT NULL,
@@ -421,7 +446,8 @@ def _calculate(symbol, frame, session, *, db_path=None, published_count=0):
     highest_volume_date = recent_volumes.idxmax()
     highest_volume = float(recent_volumes.loc[highest_volume_date])
     volume_pct = (highest_volume / baseline_volume - 1) * 100 if baseline_volume else 0.0
-    spike_dates = [highest_volume_date.date().isoformat()] if baseline_volume and highest_volume > 1.5 * baseline_volume else []
+    spike_date = volume_spike_date(baseline, recent_volumes) if has_volume_indicators else ""
+    spike_dates = [spike_date] if spike_date else []
     row = dict(symbol=symbol, date=latest_day.isoformat(), data_status="" if latest_day == session else "資料缺漏",
                close=float(close.iloc[-1]),
                change_pct=float((close.iloc[-1] / close.iloc[-2] - 1) * 100) if len(close) > 1 else 0.0,
