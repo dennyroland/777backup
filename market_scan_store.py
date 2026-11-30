@@ -65,7 +65,9 @@ def volume_spike_date(baseline, recent):
     if (len(baseline) != VOLUME_BASELINE_WINDOW or len(recent) != VOLUME_WINDOW
             or baseline.isna().any() or recent.isna().any()):
         return ""
-    baseline_mean = float(baseline.nlargest(VOLUME_BASELINE_WINDOW - 2).mean())
+    # Remove the two biggest historical-volume outliers; averaging the
+    # largest 58 would incorrectly remove the two smallest observations.
+    baseline_mean = float(baseline.nsmallest(VOLUME_BASELINE_WINDOW - 2).mean())
     if baseline_mean > 0 and float(recent.max()) > baseline_mean * 1.5:
         return pd.Timestamp(recent.idxmax()).date().isoformat()
     return ""
@@ -430,14 +432,16 @@ def _calculate(symbol, frame, session, *, db_path=None, published_count=0):
         macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
         signal = macd.ewm(span=9, adjust=False).mean()
         previous_macd, previous_signal = macd.shift(), signal.shift()
+        histogram = macd - signal
+        previous_histogram = histogram.shift()
         cross_window = min(len(macd), MACD_CROSS_WINDOW)
         cross_offset = len(macd) - cross_window
         qualifying_crosses = qualifying_macd_crosses(macd.tail(cross_window), signal.tail(cross_window))
         crosses = {
             "golden": pd.Series(False, index=macd.index),
             "death": pd.Series(False, index=macd.index),
-            "positive": (previous_macd <= 0) & (macd > 0),
-            "negative": (previous_macd >= 0) & (macd < 0),
+            "positive": (previous_histogram <= 0) & (histogram > 0),
+            "negative": (previous_histogram >= 0) & (histogram < 0),
         }
         for kind, indexes in qualifying_crosses.items():
             if indexes:
@@ -450,7 +454,7 @@ def _calculate(symbol, frame, session, *, db_path=None, published_count=0):
     # Compare the highest-volume day in the latest five sessions with a trimmed
     # prior-60-session mean, excluding the two largest baseline volumes.
     baseline = volume.iloc[-required_volume_bars:-VOLUME_WINDOW] if has_volume_indicators else None
-    baseline_volume = (float(baseline.nlargest(VOLUME_BASELINE_WINDOW - 2).mean())
+    baseline_volume = (float(baseline.nsmallest(VOLUME_BASELINE_WINDOW - 2).mean())
                        if baseline is not None and len(baseline) == VOLUME_BASELINE_WINDOW else 0.0)
     last_volume = float(volume.iloc[-1])
     recent_volumes = volume.iloc[-VOLUME_WINDOW:] if has_volume_indicators else volume.iloc[-1:]

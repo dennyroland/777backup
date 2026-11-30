@@ -79,8 +79,8 @@ function events(points) {
     const a=points[i-1],b=points[i];
     if(a.macd<=a.signal&&b.macd>b.signal)rows.push({kind:"golden",label:"黃金交叉",date:b.date});
     if(a.macd>=a.signal&&b.macd<b.signal)rows.push({kind:"death",label:"死亡交叉",date:b.date});
-    if(a.macd<=0&&b.macd>0)rows.push({kind:"positive",label:"MACD 負轉正",date:b.date});
-    if(a.macd>=0&&b.macd<0)rows.push({kind:"negative",label:"MACD 正轉負",date:b.date});
+    if(a.histogram<=0&&b.histogram>0)rows.push({kind:"positive",label:"MACD 柱狀體負轉正",date:b.date});
+    if(a.histogram>=0&&b.histogram<0)rows.push({kind:"negative",label:"MACD 柱狀體正轉負",date:b.date});
   }
   return rows;
 }
@@ -131,7 +131,7 @@ async function api(request, url) {
   if(path==="/api/sync-sheet"&&method==="POST") return json({count:0,new:0,error:"Codex Site 版本使用此瀏覽器的本機持股清單。"});
   if(path==="/api/market-scan"){
     const group=url.searchParams.get("group")||"healthcare", symbols=GROUPS[group]||GROUPS.healthcare;
-    const settled=await Promise.allSettled(symbols.map(async symbol=>{const points=await history(symbol),p=points.at(-1),prev=points.at(-2),v=points.slice(-21,-1).reduce((s,x)=>s+x.volume,0)/20,recent=points.slice(-5),baseline=points.slice(-65,-5),baselineVolume=baseline.length===60?baseline.reduce((s,x)=>s+x.volume,0)/60:0,maxVolumeDay=recent.reduce((best,x)=>x.volume>best.volume?x:best,recent[0]||p),spike=baselineVolume>0&&maxVolumeDay.volume>1.5*baselineVolume;
+    const settled=await Promise.allSettled(symbols.map(async symbol=>{const points=await history(symbol),p=points.at(-1),prev=points.at(-2),v=points.slice(-21,-1).reduce((s,x)=>s+x.volume,0)/20,recent=points.slice(-5),baseline=points.slice(-65,-5),trimmedBaseline=baseline.length===60?[...baseline].sort((a,b)=>a.volume-b.volume).slice(0,58):[],baselineVolume=trimmedBaseline.length===58?trimmedBaseline.reduce((s,x)=>s+x.volume,0)/58:0,maxVolumeDay=recent.reduce((best,x)=>x.volume>best.volume?x:best,recent[0]||p),spike=baselineVolume>0&&maxVolumeDay.volume>1.5*baselineVolume;
       const ev=events(points.slice(-120)),last=k=>[...ev].reverse().find(x=>x.kind===k)?.date||"";
       return {symbol,close:p.close,change_pct:prev?(p.close/prev.close-1)*100:0,golden:last("golden"),death:last("death"),positive:last("positive"),negative:last("negative"),volume:p.volume,vol_pct:baselineVolume?(maxVolumeDay.volume/baselineVolume-1)*100:0,spike,spike_dates:spike?[maxVolumeDay.date]:[],avg_dollar_volume:v*p.close,macd:p.macd,signal:p.signal,date:p.date};}));
     const rows=settled.filter(x=>x.status==="fulfilled").map(x=>x.value); if(!rows.length)return json({error:"目前沒有可用行情，請稍後重試。"},503);

@@ -255,7 +255,8 @@ def _stored_macd_history(symbol, session):
     close = frame["Close"].astype("float64")
     macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
     signal = macd.ewm(span=9, adjust=False).mean()
-    return pd.DataFrame({"close": close, "macd": macd, "signal": signal}).dropna()
+    return pd.DataFrame({"close": close, "macd": macd, "signal": signal,
+                         "histogram": macd - signal}).dropna()
 
 
 @app.after_request
@@ -506,10 +507,10 @@ def scan():
             recent_signal = values["signal"].tail(market_scan_store.MACD_CROSS_WINDOW)
             qualified = market_scan_store.qualifying_macd_crosses(recent_macd, recent_signal)
             latest_cross_index = len(recent_macd) - 1
-            if previous.macd <= 0 < current.macd:
-                events.append(("macd_positive", "MACD 線轉正"))
-            if previous.macd >= 0 > current.macd:
-                events.append(("macd_negative", "MACD 線轉負"))
+            if previous.histogram <= 0 < current.histogram:
+                events.append(("macd_positive", "MACD 柱狀體負轉正"))
+            if previous.histogram >= 0 > current.histogram:
+                events.append(("macd_negative", "MACD 柱狀體正轉負"))
             if latest_cross_index in qualified["golden"]:
                 events.append(("golden_cross", "MACD 黃金交叉"))
             if latest_cross_index in qualified["death"]:
@@ -530,7 +531,7 @@ def scan():
 def list_alerts():
     with connect() as db:
         rows = db.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT 100").fetchall()
-    labels = {"macd_positive": "MACD 線轉正", "macd_negative": "MACD 線轉負", "golden_cross": "MACD 黃金交叉", "death_cross": "MACD 死亡交叉"}
+    labels = {"macd_positive": "MACD 柱狀體負轉正", "macd_negative": "MACD 柱狀體正轉負", "golden_cross": "MACD 黃金交叉", "death_cross": "MACD 死亡交叉"}
     return jsonify([{"id": row["id"], "symbol": row["symbol"], "kind": row["kind"], "label": labels[row["kind"]], "date": row["signal_date"], "macd": row["macd"], "signal": row["signal"]} for row in rows])
 
 
@@ -631,9 +632,9 @@ def stock_detail(symbol):
                 events.append({"kind": "golden", "label": "黃金交叉", "date": b["date"]})
             if b["date"] in qualifying_cross_dates["death"]:
                 events.append({"kind": "death", "label": "死亡交叉", "date": b["date"]})
-            if indicator_ready and a["macd"] <= 0 < b["macd"]:
+            if indicator_ready and a["histogram"] <= 0 < b["histogram"]:
                 events.append({"kind": "positive", "label": "MACD 負轉正", "date": b["date"]})
-            if indicator_ready and a["macd"] >= 0 > b["macd"]:
+            if indicator_ready and a["histogram"] >= 0 > b["histogram"]:
                 events.append({"kind": "negative", "label": "MACD 正轉負", "date": b["date"]})
         if volume_indicator_ready:
             events.extend({"kind": "spike", "label": "爆大量", "date": day}
