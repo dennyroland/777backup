@@ -340,6 +340,13 @@ def _cached_frame(db_path, symbol, session):
     return frame
 
 
+def _valid_history_count(frame):
+    if frame is None or not {"Close", "Volume"}.issubset(frame.columns):
+        return 0
+    values = frame[["Close", "Volume"]].apply(pd.to_numeric, errors="coerce")
+    return int(values.dropna(subset=["Close", "Volume"]).shape[0])
+
+
 def _retryable_reason(reason):
     text = str(reason).lower()
     return any(token in text for token in ("無可用日線", "缺少當日收盤", "未提供該代號", "network", "timeout", "連線", "網路", "暫時"))
@@ -404,8 +411,12 @@ def _calculate(symbol, frame, session, *, db_path=None, published_count=0):
         raise ValueError("無可用日線")
     fresh_count = len(data)
     required_volume_bars = VOLUME_WINDOW + VOLUME_BASELINE_WINDOW
-    if fresh_count < required_volume_bars and published_count:
+    if fresh_count < min(published_count, PRICE_WINDOW) and published_count:
         data = _extend_confirmed_history(db_path, symbol, data, published_count, session)
+    # The web detail endpoint reads at most PRICE_WINDOW rows from SQLite.
+    # Calculate the published signals from that same window, even when the
+    # provider returned a longer initial-history download.
+    data = data.tail(PRICE_WINDOW)
     latest_day = data.index[-1].date()
     close, volume = data["Close"], data["Volume"]
     checked_volume_bars = min(len(volume), required_volume_bars)
@@ -506,8 +517,46 @@ def _download_results(symbols, session, download, *, db_path, published_rows):
                     published_count = cached_counts.get(symbol, 0)
                     symbol_data = _symbol_frame(frame, symbol, len(batch))
                     missing_from_response = symbol_data is None or symbol_data.empty
+                    history_fallback_failed = False
                     if missing_from_response:
                         symbol_data = _cached_frame(db_path, symbol, session)
+                    elif published_count >= MINIMUM_PRICE_BARS:
+                        target_count = min(published_count, PRICE_WINDOW)
+                        if _valid_history_count(symbol_data) < target_count:
+                            extended = _extend_confirmed_history(
+                                db_path, symbol, symbol_data, published_count, session)
+                            if len(extended) >= target_count:
+                                symbol_data = extended
+                            else:
+                                # Auto-adjusted historical prices can change after corporate
+                                # actions, so a short response may no longer match the cached
+                                # suffix. Never calculate indicators from that partial series:
+                                # retry one ticker with enough history to rebuild a consistent
+                                # 200-session window.
+                                try:
+                                    full = download(
+                                        [symbol],
+                                        start=(session - timedelta(days=390)).isoformat(),
+                                        end=(session + timedelta(days=1)).isoformat(),
+                                        interval="1d", auto_adjust=True, group_by="ticker",
+                                        threads=1, progress=False, timeout=25,
+                                        multi_level_index=True)
+                                    full_data = _symbol_frame(full, symbol, 1)
+                                    full_count = _valid_history_count(full_data)
+                                    if full_count >= target_count:
+                                        full_data = _extend_confirmed_history(
+                                            db_path, symbol, full_data, published_count, session)
+                                        if len(full_data) >= target_count:
+                                            symbol_data = full_data
+                                        else:
+                                            symbol_data = _cached_frame(db_path, symbol, session)
+                                            history_fallback_failed = True
+                                    else:
+                                        symbol_data = _cached_frame(db_path, symbol, session)
+                                        history_fallback_failed = True
+                                except Exception:
+                                    symbol_data = _cached_frame(db_path, symbol, session)
+                                    history_fallback_failed = True
                     row, history = _calculate(symbol, symbol_data, session,
                                               db_path=db_path, published_count=published_count)
                 except ValueError as exc:
@@ -517,7 +566,9 @@ def _download_results(symbols, session, download, *, db_path, published_rows):
                 else:
                     rows[symbol] = row
                     bars.extend(history)
-                    if download_failed or missing_from_response:
+                    if history_fallback_failed:
+                        missing[symbol] = f"Yahoo短日線與既有歷史無法核對，暫用資料庫 {row['date']} 資料"
+                    elif download_failed or missing_from_response:
                         missing[symbol] = (f"網路連線問題，暫用 {row['date']} 資料庫行情" if download_failed
                                            else f"Yahoo未提供該代號行情，暫用 {row['date']} 資料庫行情")
                     elif row.get("data_status"):
