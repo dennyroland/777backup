@@ -303,22 +303,10 @@
 
     function showMissingTargets(group) {
       const panel = $('#scanMissing');
-      const missing = (snapshot.missing || []).filter(item => group === 'all' || item.groups.includes(group));
-      panel.hidden = !missing.length;
-      if (!missing.length) {
-        panel.open = false;
-        return;
-      }
-      panel.open = true;
-      panel.querySelector('summary').textContent = `資料狀態（${missing.length} 檔）`;
-      const items = missing.map(item => {
-        const li = document.createElement('li');
-        const symbol = document.createElement('strong');
-        symbol.textContent = item.symbol;
-        li.append(symbol, `　${item.reason}`);
-        return li;
-      });
-      panel.querySelector('ul').replaceChildren(...items);
+      // Per-symbol provider gaps and pending confirmations stay in scan metadata
+      // for recovery, but do not clutter the stock list with misleading errors.
+      panel.hidden = true;
+      panel.open = false;
     }
 
     const DATE_SORT_KEYS = new Set(['golden','positive','negative','death','spike_date']);
