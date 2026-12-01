@@ -243,7 +243,22 @@ def needs_scheduled_scan(db_path, session_date, *, phase="preliminary", max_part
     latest = latest_completed_session(db_path)
     if latest != session_date:
         if latest is not None and latest > session_date:
-            return False
+            # Do not abandon a previously published session just because a
+            # newer session exists. Only retry sessions with explicit pending
+            # confirmation symbols; completed history remains frozen.
+            if phase != "confirmation" or not Path(db_path).is_file():
+                return False
+            day = session_date.isoformat()
+            with _db(db_path, readonly=True) as db:
+                confirmation = _confirmation(db, day)
+                if (confirmation is None or confirmation["pending"] in (None, "[]")):
+                    return False
+                retries = db.execute(
+                    "SELECT COUNT(*) FROM market_scan_attempts WHERE session_date=? AND id>?",
+                    (day, confirmation["first_attempt_id"]),
+                ).fetchone()[0]
+                return retries < max_partial_retries and _retry_interval_elapsed(
+                    db, day, after_id=confirmation["first_attempt_id"] - 1, now=now)
         if not Path(db_path).is_file():
             return True
         with _db(db_path, readonly=True) as db:
@@ -606,8 +621,9 @@ def _download_results(symbols, session, download, *, db_path, published_rows, ph
     rows, bars, missing, invalid = {}, [], {}, {}
     pending = list(symbols)
     cached_counts = {symbol: _cached_history_count(db_path, symbol, session) for symbol in pending}
-    update_dates = ({session.isoformat()} if phase == "preliminary"
-                    else _confirmation_session_dates(session))
+    # A review refreshes only its target session. Historical pending symbols
+    # can be repaired without rewriting already-correct neighboring bars.
+    update_dates = {session.isoformat()}
     source_start = min(update_dates)
     for size in (40, 12, 1):
         # A provider-wide outage should not trigger hundreds of single-name requests.
@@ -728,6 +744,7 @@ def _run_locked(db_path, session, phase, loader, download):
         groups = json.loads(saved["members"]) if saved else None
         rows = json.loads(saved["results"]) if saved else {}
         missing = json.loads(saved["missing"]) if saved else {}
+        previous_missing = dict(missing)
         pending = json.loads(confirmation["pending"]) if confirmation and confirmation["pending"] is not None else None
         if saved and ((phase == "preliminary" and (confirmation or not missing)) or pending == []):
             return dict(status="skipped", phase=phase, as_of=day, count=len(rows), target_count=len(rows) + len(missing),
@@ -769,6 +786,11 @@ def _run_locked(db_path, session, phase, loader, download):
         fresh, bars, missing, invalid = _download_results(requested, session, download, db_path=db_path,
                                                           published_rows=rows if phase == "confirmation" else {},
                                                           phase=phase)
+        if phase == "confirmation" and pending is not None:
+            # Preserve non-retryable status for symbols outside this retry
+            # batch; do not clear their notices without checking them.
+            missing.update({symbol: reason for symbol, reason in previous_missing.items()
+                            if symbol not in requested})
         _purge_invalid_symbols(db_path, invalid)
         for symbol in invalid:
             rows.pop(symbol, None)
@@ -776,9 +798,9 @@ def _run_locked(db_path, session, phase, loader, download):
         targets = [symbol for symbol in targets if symbol not in invalid]
         groups = {key: [symbol for symbol in symbols if symbol not in invalid]
                   for key, symbols in groups.items()}
-        update_days = {session.isoformat()} if phase == "preliminary" else _confirmation_session_dates(session)
-        # New symbols need one full initial history. Existing symbols are immutable
-        # outside the current session and the five-session confirmation window.
+        update_days = {session.isoformat()}
+        # New symbols need one full initial history. Existing symbols are
+        # immutable outside the exact session being scanned.
         bars = [bar for bar in bars if bar[0] not in existing_symbols or bar[1] in update_days]
         if phase == "confirmation" and not fresh and saved:
             # Keep the already-published preliminary snapshot visible and retry
@@ -818,7 +840,7 @@ def _run_locked(db_path, session, phase, loader, download):
                         WHERE id=?""", (finished, len(rows), json.dumps(missing), attempt))
             db.execute("UPDATE market_scan_attempts SET corrected_bars=? WHERE id=?",
                        (corrected_bars, attempt))
-        if phase == "confirmation":
+        if phase == "confirmation" and latest_completed_session(db_path) == session:
             confirm_sheet_lists(db_path, finished)
         return dict(status="complete", phase=phase, as_of=day, count=len(rows), target_count=len(targets),
                     missing_count=len(unavailable), confirmation_pending_count=len(retry_symbols) if phase == "confirmation" else None,
