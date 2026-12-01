@@ -169,7 +169,9 @@ if PUBLIC_SHARED:
                     time.sleep(5)
             if scan_guard is None:
                 raise TimeoutError("市場掃描仍在執行，暫不替換資料庫。")
-            market_result = sync(source, DB_PATH, include_bars=True, force=True)
+            # Never replace a newer live Raspberry Pi database with an older
+            # repository snapshot during deployment.
+            market_result = sync(source, DB_PATH, include_bars=True, force=False)
             market_scan_store.remove_permanently_excluded_symbols(DB_PATH)
             with connect() as db:
                 db.execute("INSERT OR REPLACE INTO market_scan_migrations(migration_key,applied_at) VALUES(?,?)",

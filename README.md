@@ -69,7 +69,7 @@ curl -fsS http://127.0.0.1:5002/healthz
 
 手動觸發檢查可執行 `systemctl --user start denny777-deploy.service`。在 ropihung 查看最近紀錄可執行 `journalctl _SYSTEMD_USER_UNIT=denny777-deploy.service -n 50 --no-pager`。
 
-`denny777-market-scan.timer` 每 5 分鐘檢查一次 NYSE 日曆，只會在交易日收盤後 20 分鐘開始初掃、60 分鐘開始複核；一般為美東 16:20、17:00，13:00 提早收盤時為 13:20、14:00。若初掃耗時較久，服務完成後會在下一個 5 分鐘檢查點接續複核。行情逐檔處理，缺少個別代號不會阻擋其他已取得行情發布；缺漏代號保留為待補並在後續執行中重試。初掃與複核會保存 OHLCV 日線；舊資料庫缺少 OHLC 時，排程會重新抓取完整歷史以補足，網頁查詢不會觸發抓取。複核重新抓取名單行情；若 Yahoo 回傳的歷史資料較短，只有在重疊日期及收盤價吻合時才以快取的舊資料補齊歷史區段。主機恢復後會檢查最近到期的階段。手動檢查可用 `systemctl --user start denny777-market-scan.service`，實際發布結果可查 `/api/market-scan/latest`。選擇特定歷史日期與分類的例子為 `/api/market-scan?as_of=2026-11-18&group=sheet`。
+`denny777-market-scan.timer` 每 5 分鐘檢查一次 NYSE 日曆；這只檢查排程是否到期，不會每次都重抓行情。初掃在交易日收盤後 60 分鐘開始，初次複核在收盤後 120 分鐘開始；一般為美東 17:00、18:00，13:00 提早收盤時為 14:00、15:00。若初掃耗時較久，服務完成後會在下一個 5 分鐘檢查點接續複核。若第一次複核仍缺行情，缺漏代號每小時重試一次，最多 5 次；取得資料的代號會停止重試。行情逐檔處理，缺少個別代號不會阻擋其他已取得行情發布；最終仍缺漏者保留為待補。初掃與複核會保存 OHLCV 日線；舊資料庫缺少 OHLC 時，排程會重新抓取完整歷史以補足，網頁查詢不會觸發抓取。複核重新抓取名單行情；若 Yahoo 回傳的歷史資料較短，只有在重疊日期及收盤價吻合時才以快取的舊資料補齊歷史區段。主機恢復後會檢查最近到期的階段。手動檢查可用 `systemctl --user start denny777-market-scan.service`，實際發布結果可查 `/api/market-scan/latest`。選擇特定歷史日期與分類的例子為 `/api/market-scan?as_of=2026-11-18&group=sheet`。
 
 持股匯入表的設定和正式 SQLite 資料庫存放在 Pi 上。行情與訊號僅供資訊參考。
 

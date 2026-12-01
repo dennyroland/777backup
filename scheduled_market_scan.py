@@ -9,8 +9,8 @@ import exchange_calendars as xcals
 
 
 NEW_YORK = ZoneInfo("America/New_York")
-PRELIMINARY_DELAY = timedelta(minutes=20)
-CONFIRMATION_DELAY = timedelta(minutes=60)
+PRELIMINARY_DELAY = timedelta(minutes=60)
+CONFIRMATION_DELAY = timedelta(minutes=120)
 
 
 def _latest_due_close(now: datetime) -> datetime:
