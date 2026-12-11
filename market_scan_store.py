@@ -91,6 +91,15 @@ def init_schema(db):
     # NULL pending means a confirmation has started but none has been published yet.
     db.execute("""CREATE TABLE IF NOT EXISTS market_scan_confirmations (
         session_date TEXT PRIMARY KEY, first_attempt_id INTEGER NOT NULL, pending TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS market_scan_backfill_state (
+        id INTEGER PRIMARY KEY CHECK(id=1), last_enqueued_session TEXT NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS market_scan_backfill (
+        session_date TEXT PRIMARY KEY, members TEXT, roster_source_date TEXT,
+        status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+        next_retry_at TEXT, last_error TEXT)""")
+    if not db.execute("SELECT 1 FROM market_scan_backfill_state WHERE id=1").fetchone():
+        latest = db.execute("SELECT MAX(session_date) FROM daily_market_scans").fetchone()[0] or ""
+        db.execute("INSERT INTO market_scan_backfill_state(id,last_enqueued_session) VALUES(1,?)", (latest,))
     db.execute("""CREATE TABLE IF NOT EXISTS market_invalid_symbols (
         symbol TEXT PRIMARY KEY, confirmed_at TEXT NOT NULL, reason TEXT NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS market_bars (
@@ -431,6 +440,121 @@ def _retryable_reason(reason):
     return any(token in text for token in ("無可用日線", "缺少當日收盤", "未提供該代號", "network", "timeout", "連線", "網路", "暫時"))
 
 
+def enqueue_backfill_sessions(db_path, latest_session):
+    """Persist each newly elapsed exchange session and its then-known roster."""
+    import exchange_calendars as xcals
+
+    with _db(db_path) as db:
+        init_schema(db)
+        cursor = db.execute("SELECT last_enqueued_session FROM market_scan_backfill_state WHERE id=1").fetchone()[0]
+        if not cursor:
+            cursor = latest_session.isoformat()
+        start = date.fromisoformat(cursor) + timedelta(days=1)
+        if start <= latest_session:
+            calendar = xcals.get_calendar("XNYS")
+            sessions = calendar.sessions_in_range(pd.Timestamp(start), pd.Timestamp(latest_session))
+            previous_members = None
+            previous_day = None
+            for stamp in sessions:
+                day = stamp.date().isoformat()
+                saved = db.execute("SELECT members,missing FROM daily_market_scans WHERE session_date=?", (day,)).fetchone()
+                if saved:
+                    members = saved["members"]
+                    source_day = day
+                    missing = json.loads(saved["missing"] or "{}")
+                    status = "pending" if any(_retryable_reason(reason) for reason in missing.values()) else "complete"
+                else:
+                    if previous_members is None:
+                        previous = db.execute("SELECT session_date,members FROM daily_market_scans WHERE session_date<? "
+                                              "ORDER BY session_date DESC LIMIT 1", (day,)).fetchone()
+                        if previous:
+                            previous_members, previous_day = previous["members"], previous["session_date"]
+                    members, source_day, status = previous_members, previous_day, "pending"
+                db.execute("""INSERT INTO market_scan_backfill(session_date,members,roster_source_date,status)
+                              VALUES(?,?,?,?) ON CONFLICT(session_date) DO UPDATE SET
+                              members=CASE WHEN excluded.members IS NOT NULL THEN excluded.members ELSE market_scan_backfill.members END,
+                              roster_source_date=CASE WHEN excluded.roster_source_date IS NOT NULL THEN excluded.roster_source_date ELSE market_scan_backfill.roster_source_date END,
+                              status=CASE WHEN excluded.status='complete' THEN 'complete' ELSE market_scan_backfill.status END""",
+                           (day, members, source_day, status))
+                if saved:
+                    previous_members, previous_day = saved["members"], day
+        # Seed retries for older published sessions that were already marked
+        # incomplete before this durable queue was introduced.
+        for saved in db.execute("SELECT session_date,members,missing FROM daily_market_scans WHERE session_date<=?",
+                                (latest_session.isoformat(),)).fetchall():
+            missing = json.loads(saved["missing"] or "{}")
+            if any(_retryable_reason(reason) for reason in missing.values()):
+                db.execute("""INSERT OR IGNORE INTO market_scan_backfill(session_date,members,roster_source_date,status)
+                              VALUES(?,?,?,'pending')""",
+                           (saved["session_date"], saved["members"], saved["session_date"]))
+        db.execute("UPDATE market_scan_backfill_state SET last_enqueued_session=? WHERE id=1",
+                   (latest_session.isoformat(),))
+
+
+def next_backfill_session(db_path, latest_session, *, now=None, include_latest=False):
+    """Return the oldest due gap, without dropping it after a retry limit."""
+    current = now or datetime.now(timezone.utc)
+    current = current.astimezone(timezone.utc) if current.utcoffset() is not None else current.replace(tzinfo=timezone.utc)
+    with _db(db_path) as db:
+        init_schema(db)
+        operator = "<=" if include_latest else "<"
+        rows = db.execute("SELECT * FROM market_scan_backfill WHERE status='pending' AND session_date" + operator + "? "
+                          "ORDER BY session_date", (latest_session.isoformat(),)).fetchall()
+        for row in rows:
+            if row["next_retry_at"]:
+                try:
+                    if datetime.fromisoformat(row["next_retry_at"]) > current:
+                        continue
+                except ValueError:
+                    pass
+            result = dict(row)
+            result["published"] = bool(db.execute(
+                "SELECT 1 FROM daily_market_scans WHERE session_date=?", (row["session_date"],)).fetchone())
+            return result
+    return None
+
+
+def finish_backfill_attempt(db_path, session_date, *, error=None, now=None):
+    """Close a queue attempt; retry transient gaps indefinitely with capped backoff."""
+    current = now or datetime.now(timezone.utc)
+    current = current.astimezone(timezone.utc) if current.utcoffset() is not None else current.replace(tzinfo=timezone.utc)
+    day = session_date.isoformat()
+    refresh_symbols = []
+    completed = False
+    with _db(db_path) as db:
+        init_schema(db)
+        queue = db.execute("SELECT attempts FROM market_scan_backfill WHERE session_date=?", (day,)).fetchone()
+        if queue is None:
+            return
+        saved = db.execute("SELECT members,missing,results FROM daily_market_scans WHERE session_date=?", (day,)).fetchone()
+        if saved:
+            missing = json.loads(saved["missing"] or "{}")
+            retryable = any(_retryable_reason(reason) for reason in missing.values())
+            if not retryable and error is None:
+                db.execute("UPDATE market_scan_backfill SET members=?,roster_source_date=?,status='complete',next_retry_at=NULL,last_error=NULL WHERE session_date=?",
+                           (saved["members"], day, day))
+                refresh_symbols = list(json.loads(saved["results"] or "{}"))
+                completed = True
+            else:
+                refresh_symbols = []
+        if not completed:
+            roster = saved["members"] if saved else None
+            attempts = int(queue["attempts"]) + 1
+            delay = min(RETRY_INTERVAL * (2 ** min(attempts - 1, 5)), timedelta(hours=24))
+            next_retry = (current + delay).isoformat(timespec="seconds")
+            message = error or ("待補缺漏行情" if saved else "掃描尚未成功發布")
+            db.execute("UPDATE market_scan_backfill SET members=COALESCE(?,members),status='pending',attempts=?,next_retry_at=?,last_error=? WHERE session_date=?",
+                       (roster, attempts, next_retry, message, day))
+    if completed and refresh_symbols:
+        recalculate_latest_scan_rows(db_path, refresh_symbols)
+
+
+def backfill_roster(db_path, session_date):
+    with _db(db_path, readonly=True) as db:
+        row = db.execute("SELECT members FROM market_scan_backfill WHERE session_date=?", (session_date.isoformat(),)).fetchone()
+    return json.loads(row["members"]) if row and row["members"] else None
+
+
 def _is_explicitly_invalid_ticker(symbol):
     """Only Yahoo's explicit missing-ticker exception is strong enough to purge a symbol."""
     try:
@@ -617,6 +741,56 @@ def recompute_latest_snapshot_signals(db_path):
                    (SIGNAL_DEFINITION_MIGRATION, _now()))
     return {"migrated": True, "as_of": session.isoformat(), "updated": updated}
 
+
+def recalculate_latest_scan_rows(db_path, symbols):
+    """Refresh latest derived rows after older missing bars have been restored."""
+    symbols = set(symbols or ())
+    if not symbols:
+        return 0
+    with _db(db_path, readonly=True) as db:
+        saved = db.execute("SELECT session_date,published_at,results FROM daily_market_scans "
+                           "ORDER BY session_date DESC LIMIT 1").fetchone()
+        if not saved:
+            return 0
+        session = date.fromisoformat(saved["session_date"])
+        results = json.loads(saved["results"] or "{}")
+        updated = 0
+        for symbol in symbols.intersection(results):
+            records = db.execute(
+                "SELECT day,open,high,low,close,volume FROM market_bars "
+                "WHERE symbol=? AND day<=? ORDER BY day DESC LIMIT ?",
+                (symbol, session.isoformat(), PRICE_WINDOW),
+            ).fetchall()
+            if not records:
+                continue
+            frame = pd.DataFrame.from_records(
+                [tuple(record) for record in reversed(records)],
+                columns=["day", "Open", "High", "Low", "Close", "Volume"],
+            ).set_index("day")
+            frame.index = pd.to_datetime(frame.index)
+            try:
+                current, _ = _calculate(symbol, frame, session)
+            except (TypeError, ValueError):
+                continue
+            previous = results[symbol]
+            for key, value in previous.items():
+                current.setdefault(key, value)
+            if current != previous:
+                results[symbol] = current
+                updated += 1
+    if not updated:
+        return 0
+    with _db(db_path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        current = db.execute("SELECT session_date,published_at FROM daily_market_scans "
+                             "ORDER BY session_date DESC LIMIT 1").fetchone()
+        if (not current or current["session_date"] != saved["session_date"]
+                or current["published_at"] != saved["published_at"]):
+            return 0
+        db.execute("UPDATE daily_market_scans SET results=? WHERE session_date=?",
+                   (json.dumps(results, allow_nan=False), session.isoformat()))
+    return updated
+
 def _download_results(symbols, session, download, *, db_path, published_rows, phase="preliminary"):
     rows, bars, missing, invalid = {}, [], {}, {}
     pending = list(symbols)
@@ -693,7 +867,8 @@ def _download_results(symbols, session, download, *, db_path, published_rows, ph
                 rows.pop(symbol, None)
     return rows, bars, missing, invalid
 
-def run_scan(db_path, session_date, *, phase="preliminary", load_universe=None, download=None):
+def run_scan(db_path, session_date, *, phase="preliminary", load_universe=None, download=None,
+             persist_universe=True):
     """Publish one session; the first confirmation re-fetches the entire initial roster."""
     if type(session_date) is not date:
         raise TypeError("session_date must be a date")
@@ -709,7 +884,8 @@ def run_scan(db_path, session_date, *, phase="preliminary", load_universe=None, 
             if "locked" not in str(exc).lower():
                 raise
             raise ScanUnavailable("已有掃描正在執行。") from exc
-        return _run_locked(db_path, session_date, phase, load_universe, download or yf.download)
+        return _run_locked(db_path, session_date, phase, load_universe, download or yf.download,
+                           persist_universe=persist_universe)
 
 
 def _confirmation_session_dates(session):
@@ -732,7 +908,7 @@ def _count_changed_bars(db, bars):
     return changed
 
 
-def _run_locked(db_path, session, phase, loader, download):
+def _run_locked(db_path, session, phase, loader, download, *, persist_universe=True):
     day = session.isoformat()
     with _db(db_path) as db:
         db.execute("PRAGMA journal_mode=WAL")
@@ -757,7 +933,8 @@ def _run_locked(db_path, session, phase, loader, download):
     try:
         if groups is None:
             groups = _load_groups(loader)
-            save_sheet_lists(db_path, groups, read_at=attempt_started)
+            if persist_universe:
+                save_sheet_lists(db_path, groups, read_at=attempt_started)
         targets = list(dict.fromkeys(s for symbols in groups.values() for s in symbols))
         # Include browser-specific holdings in the shared scan pass so their
         # prices, signals, and history are available from SQLite intraday.

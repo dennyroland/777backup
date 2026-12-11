@@ -36,19 +36,35 @@ def run_if_due(db_path: Path, now: datetime):
     close = _latest_due_close(now)
     target = close.date()
     phase = "confirmation" if now.astimezone(timezone.utc) >= close + CONFIRMATION_DELAY else "preliminary"
-    if needs_scheduled_scan(db_path, target, phase=phase, now=now):
-        return run_scan(db_path, target, phase=phase)
+    import market_scan_store
 
-    # Once the latest session's due work is complete (or not yet due), spend
-    # an idle timer tick retrying one failed review from the recent five
-    # exchange sessions. The newest pending historical session gets priority.
-    market = xcals.get_calendar("XNYS")
-    sessions = market.sessions_in_range(
-        pd.Timestamp(target - timedelta(days=14)), pd.Timestamp(target))
-    recent_sessions = [stamp.date() for stamp in sessions[-5:]]
-    for old_session in reversed(recent_sessions[:-1]):
-        if needs_scheduled_scan(db_path, old_session, phase="confirmation", now=now):
-            return run_scan(db_path, old_session, phase="confirmation")
+    # Persist the exchange-session backlog before touching today's scan. This
+    # also covers machines that were powered off while the timer was missed.
+    market_scan_store.enqueue_backfill_sessions(db_path, target)
+    if needs_scheduled_scan(db_path, target, phase=phase, now=now):
+        try:
+            result = run_scan(db_path, target, phase=phase)
+        except Exception as exc:
+            market_scan_store.finish_backfill_attempt(db_path, target, error=str(exc), now=now)
+            raise
+        market_scan_store.finish_backfill_attempt(db_path, target, now=now)
+        return result
+
+    pending = market_scan_store.next_backfill_session(
+        db_path, target, now=now, include_latest=(phase == "confirmation"))
+    if pending:
+        old_session = date.fromisoformat(pending["session_date"])
+        old_phase = "confirmation" if pending["published"] else "preliminary"
+        roster = market_scan_store.backfill_roster(db_path, old_session)
+        loader = (lambda: roster) if roster else None
+        try:
+            result = run_scan(db_path, old_session, phase=old_phase, load_universe=loader,
+                              persist_universe=roster is None)
+        except Exception as exc:
+            market_scan_store.finish_backfill_attempt(db_path, old_session, error=str(exc), now=now)
+            return {"status": "backfill_pending", "as_of": old_session.isoformat(), "error": str(exc)}
+        market_scan_store.finish_backfill_attempt(db_path, old_session, now=now)
+        return result
     return None
 
 
