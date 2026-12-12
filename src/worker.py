@@ -12,6 +12,10 @@ from workers import WorkerEntrypoint, Response, fetch
 
 GROUPS = {
     "sp500": ("S&P 500", None, 500),
+    "midcap400": ("MidCap 400", None, 400),
+    "dow": ("道瓊工業", None, 30),
+    "nasdaq": ("NASDAQ", None, 5000),
+    "russell2000": ("羅素2000", None, 2000),
     "healthcare": ("Healthcare", "Healthcare", 50),
     "financial": ("Financials", "Financial Services", 10),
     "telecom": ("Telecom operators", "Telecom Services", 10),
@@ -21,6 +25,8 @@ GROUPS = {
 FIXED_GROUPS = {
     "energy": ["CEG", "VST", "TLN", "NRG", "NEE", "AEP", "SO", "FE", "DUK", "GEV", "BE", "ETN", "PWR", "XLU", "GRID"],
 }
+UI_GROUPS = ("sp500", "midcap400", "dow", "healthcare", "financial", "telecom", "consumer", "energy", "russell2000", "sheet", "etf", "my", "nasdaq", "all")
+UI_LABELS = dict(zip(UI_GROUPS, ("S&P 500", "MidCap 400", "道瓊工業", "醫療保健", "金融", "電信", "消費品", "AI電力", "羅素2000", "觀察清單", "ETF清單", "我的持股", "NASDAQ", "全部 (合併去重)")))
 LABELS = {
     "macd_positive": "MACD 線轉正",
     "macd_negative": "MACD 線轉負",
@@ -58,11 +64,25 @@ def latest_event(points, kind):
             return cur["date"]
         if kind == "death" and prev["macd"] >= prev["signal"] and cur["macd"] < cur["signal"]:
             return cur["date"]
-        if kind == "positive" and prev["macd"] <= 0 < cur["macd"]:
+        if kind == "positive" and prev["histogram"] <= 0 < cur["histogram"]:
             return cur["date"]
-        if kind == "negative" and prev["macd"] >= 0 > cur["macd"]:
+        if kind == "negative" and prev["histogram"] >= 0 > cur["histogram"]:
             return cur["date"]
     return ""
+
+
+def latest_recent_signal(points, kinds, window=5):
+    """Return only the newest zero-cross/crossover direction in the last N bars."""
+    cutoff={p["date"] for p in points[-window:]}
+    events=[]
+    for i in range(1,len(points)):
+        a,b=points[i-1],points[i]
+        if b["date"] not in cutoff: continue
+        if "positive" in kinds and a["histogram"]<=0<b["histogram"]:events.append((b["date"],"positive"))
+        if "negative" in kinds and a["histogram"]>=0>b["histogram"]:events.append((b["date"],"negative"))
+        if "golden" in kinds and a["macd"]<=a["signal"] and b["macd"]>b["signal"]:events.append((b["date"],"golden"))
+        if "death" in kinds and a["macd"]>=a["signal"] and b["macd"]<b["signal"]:events.append((b["date"],"death"))
+    return max(events,default=("", ""))[1], max(events,default=("", ""))[0]
 
 
 class Default(WorkerEntrypoint):
@@ -89,6 +109,22 @@ class Default(WorkerEntrypoint):
                     raise ValueError("股數須大於 0，持有成本不可小於 0。")
                 await self.run("INSERT INTO holdings(symbol,shares,cost,source) VALUES(?,?,?,'app') ON CONFLICT(symbol) DO UPDATE SET shares=excluded.shares,cost=excluded.cost,source='app'", symbol, shares, cost)
                 return Response.json({"symbol": symbol, "shares": shares, "cost": cost})
+            if path == "/api/my-holdings" and method == "GET":
+                key = self.watchlist_key(request)
+                return Response.json(await self.all("SELECT symbol FROM user_holdings WHERE watchlist_id=? ORDER BY symbol", key))
+            if path == "/api/my-holdings" and method == "POST":
+                key = self.watchlist_key(request)
+                data = plain(await request.json()); symbol = valid_symbol(data.get("symbol"))
+                await self.run("INSERT OR IGNORE INTO user_holdings(watchlist_id,symbol,created_at) VALUES(?,?,?)", key, symbol, datetime.now(timezone.utc).isoformat())
+                return Response.json({"symbol": symbol})
+            if path.startswith("/api/my-holdings/") and method == "DELETE":
+                key = self.watchlist_key(request); symbol = valid_symbol(unquote(path.rsplit("/",1)[-1]))
+                await self.run("DELETE FROM user_holdings WHERE watchlist_id=? AND symbol=?", key, symbol)
+                return Response.json({"ok": True})
+            if path == "/api/watchlist-scan" and method == "GET":
+                key = self.watchlist_key(request)
+                symbols = [r["symbol"] for r in await self.all("SELECT symbol FROM user_holdings WHERE watchlist_id=? ORDER BY symbol", key)]
+                return Response.json(await self.scan_symbols(symbols, "my", "我的持股"))
             if path.startswith("/api/holdings/") and method == "DELETE":
                 symbol = valid_symbol(unquote(path.rsplit("/", 1)[-1]))
                 await self.run("DELETE FROM holdings WHERE symbol=?", symbol)
@@ -126,8 +162,9 @@ class Default(WorkerEntrypoint):
             if path.startswith("/api/stock-detail/"):
                 symbol = valid_symbol(unquote(path.rsplit("/", 1)[-1]))
                 data = await self.stock_data(symbol)
-                return Response.json({"symbol": symbol, "date": data["points"][-1]["date"], "points": data["points"][-240:], "events": data["events"]})
-            if path == "/api/market-scan" and method == "GET":
+                pts=data["points"]
+                return Response.json({"symbol": symbol, "date": pts[-1]["date"], "bar_count":len(pts), "indicator_ready":len(pts)>=35, "volume_indicator_ready":len(pts)>=65, "current_volume_spike_date":data.get("spike_date"), "events":data["events"], "points":pts[-240:]})
+            if path in ("/api/market-scan", "/api/market-scan/latest") and method == "GET":
                 return Response.json(await self.market_scan(parsed))
             asset = await self.env.ASSETS.fetch(request)
             return asset
@@ -151,7 +188,14 @@ class Default(WorkerEntrypoint):
         await self.run("CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY AUTOINCREMENT,symbol TEXT NOT NULL,kind TEXT NOT NULL,signal_date TEXT NOT NULL,macd REAL NOT NULL,signal REAL NOT NULL,created_at TEXT NOT NULL,UNIQUE(symbol,kind,signal_date))")
         await self.run("CREATE TABLE IF NOT EXISTS universe_cache(group_name TEXT PRIMARY KEY,symbols TEXT NOT NULL,updated_at TEXT NOT NULL)")
         await self.run("CREATE TABLE IF NOT EXISTS market_scan_results(group_name TEXT NOT NULL,as_of TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(group_name,as_of))")
+        await self.run("CREATE TABLE IF NOT EXISTS user_holdings(watchlist_id TEXT NOT NULL,symbol TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(watchlist_id,symbol))")
         SCHEMA_READY = True
+
+    def watchlist_key(self, request):
+        from js import String
+        key = str(request.headers.get("X-Watchlist-ID") or "").strip()
+        if not key or len(key)>100 or not re.fullmatch(r"[A-Za-z0-9_-]+",key): raise ValueError("持股識別碼無效")
+        return key
 
     async def get_json(self, url, init=None):
         response = await fetch(url, **(init or {}))
@@ -198,10 +242,16 @@ class Default(WorkerEntrypoint):
         events = []
         for i in range(1, len(points)):
             prev, cur = points[i - 1], points[i]
-            for condition, kind, label in ((prev["macd"] <= prev["signal"] and cur["macd"] > cur["signal"], "golden", "黃金交叉"), (prev["macd"] >= prev["signal"] and cur["macd"] < cur["signal"], "death", "死亡交叉"), (prev["macd"] <= 0 < cur["macd"], "positive", "MACD 負轉正"), (prev["macd"] >= 0 > cur["macd"], "negative", "MACD 正轉負")):
+            for condition, kind, label in ((prev["macd"] <= prev["signal"] and cur["macd"] > cur["signal"], "golden", "黃金交叉"), (prev["macd"] >= prev["signal"] and cur["macd"] < cur["signal"], "death", "死亡交叉"), (prev["histogram"] <= 0 < cur["histogram"], "positive", "MACD 負轉正"), (prev["histogram"] >= 0 > cur["histogram"], "negative", "MACD 正轉負")):
                 if condition:
                     events.append({"kind": kind, "label": label, "date": cur["date"]})
-        return {"points": points, "events": list(reversed(events))}
+        spike_date=""
+        if len(points)>=65:
+            baseline=sorted((p["volume"] for p in points[-65:-5]),reverse=True)[2:]
+            avg=sum(baseline)/len(baseline) if baseline else 0
+            max_day=max(points[-5:],key=lambda p:p["volume"])
+            if avg and max_day["volume"]>avg*1.5: spike_date=max_day["date"]
+        return {"points": points, "events": list(reversed(events)),"spike_date":spike_date}
 
     async def scan_holdings(self):
         await self.sync_sheet()
@@ -213,8 +263,8 @@ class Default(WorkerEntrypoint):
                 points = (await self.stock_data(symbol))["points"]
                 if len(points) < 2: continue
                 a, b = points[-2], points[-1]; found = []
-                if a["macd"] <= 0 < b["macd"]: found.append(("macd_positive", "MACD 線轉正"))
-                if a["macd"] >= 0 > b["macd"]: found.append(("macd_negative", "MACD 線轉負"))
+                if a["histogram"] <= 0 < b["histogram"]: found.append(("macd_positive", "MACD 負轉正"))
+                if a["histogram"] >= 0 > b["histogram"]: found.append(("macd_negative", "MACD 正轉負"))
                 if a["macd"] <= a["signal"] and b["macd"] > b["signal"]: found.append(("golden_cross", "MACD 黃金交叉"))
                 if a["macd"] >= a["signal"] and b["macd"] < b["signal"]: found.append(("death_cross", "MACD 死亡交叉"))
                 for kind, label in found:
@@ -254,6 +304,17 @@ class Default(WorkerEntrypoint):
         return {"count": count, "new": imported, "error": None}
 
     async def market_symbols(self, group):
+        if group in ("sheet", "etf"):
+            sheet_id=str(getattr(self.env,"SHEET_ID","") or "")
+            gid=str(getattr(self.env,"SHEET_GID","0") or "0")
+            if not sheet_id: raise ValueError("尚未設定 Google Sheet")
+            csv_text=await (await fetch(f"https://docs.google.com/spreadsheets/d/{quote(sheet_id)}/export?format=csv&gid={quote(gid)}")).text()
+            rows=list(csv.reader(io.StringIO(csv_text)))
+            if not rows: return []
+            header=[x.strip().casefold() for x in rows[0]]
+            col=next((i for i,h in enumerate(header) if h in (("美股觀察名單","觀察清單") if group=="sheet" else ("美股etf名單","etf清單"))),None)
+            if col is None: col=2 if group=="sheet" else 1
+            return list(dict.fromkeys(valid_symbol(row[col]) for row in rows[1:] if len(row)>col and row[col].strip()))
         if group not in GROUPS: raise ValueError("未知的股票分類")
         if group in FIXED_GROUPS:
             symbols = FIXED_GROUPS[group]
@@ -264,16 +325,28 @@ class Default(WorkerEntrypoint):
             updated = datetime.fromisoformat(cached[0]["updated_at"])
             if datetime.now(timezone.utc) - updated < timedelta(days=7): return json.loads(cached[0]["symbols"])
         label, sector, limit = GROUPS[group]
-        if group == "sp500":
-            response = await fetch("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", headers={"User-Agent": "Mozilla/5.0 Denny888/1.0"})
+        if group in ("sp500","midcap400","dow"):
+            wiki={"sp500":"https://en.wikipedia.org/wiki/List_of_S%26P_500_companies","midcap400":"https://en.wikipedia.org/wiki/List_of_S%26P_400_companies","dow":"https://en.wikipedia.org/wiki/List_of_Dow_Jones_Industrial_Average_companies"}[group]
+            response = await fetch(wiki, headers={"User-Agent": "Mozilla/5.0 Denny888/1.0"})
             html = await response.text(); symbols = []
             match = re.search(r'<table[^>]*id="constituents"[^>]*>(.*?)</table>', html, re.S)
+            if not match: match=re.search(r'<table[^>]*class="[^"]*wikitable[^"]*"[^>]*>(.*?)</table>',html,re.S)
             if not match: raise ValueError("暫時無法讀取 S&P 500 名單")
             for row in re.findall(r"<tr[^>]*>(.*?)</tr>", match.group(1), re.S):
                 cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
                 if cells:
                     ticker = re.sub(r"<[^>]+>", "", cells[0]).strip()
                     if re.fullmatch(r"[A-Z]{1,5}(?:\.[A-Z])?", ticker): symbols.append(ticker.replace(".", "-"))
+        elif group in ("nasdaq","russell2000"):
+            url="https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt" if group=="nasdaq" else "https://www.ishares.com/us/products/239710/ishares-russell-2000-etf/latest-holdings.csv"
+            text=await (await fetch(url,headers={"User-Agent":"Mozilla/5.0 Denny888/1.0"})).text()
+            if group=="nasdaq":
+                symbols=[r.split("|")[0] for r in text.splitlines()[1:] if "|" in r and not r.startswith("File Creation Time") and r.split("|")[0].isalpha()]
+            else:
+                symbols=[]
+                for row in csv.DictReader(io.StringIO(text)):
+                    sym=(row.get("Ticker") or row.get("Symbol") or "").strip()
+                    if sym and re.fullmatch(r"[A-Z][A-Z0-9.-]{0,9}",sym):symbols.append(sym.replace(".","-"))
         else:
             sectors = ("Consumer Defensive", "Consumer Cyclical") if group == "consumer" else (sector,)
             collected = {}
@@ -294,25 +367,42 @@ class Default(WorkerEntrypoint):
         group = str(parsed.searchParams.get("group") or "healthcare")
         offset = int(parsed.searchParams.get("offset") or "0")
         limit = min(15, max(1, int(parsed.searchParams.get("limit") or "15")))
+        if group == "my":
+            return await self.scan_symbols([],group,UI_LABELS[group])
+        if group == "all":
+            group="sp500"
         symbols = await self.market_symbols(group)
+        return await self.scan_symbols(symbols,group,GROUPS[group][0],parsed)
+
+    async def scan_symbols(self,symbols,group,label,parsed=None):
+        offset = int(parsed.searchParams.get("offset") or "0") if parsed else 0
+        limit = min(15, max(1, int(parsed.searchParams.get("limit") or "15"))) if parsed else 15
         rows = []
         for symbol in symbols[offset:offset + limit]:
             try:
                 points = (await self.stock_data(symbol))["points"]
-                if len(points) < 35: continue
+                if not points: continue
                 current, previous = points[-1], points[-2]
                 recent_volumes = points[-5:]
                 baseline_volumes = points[-65:-5] if len(points) >= 65 else []
-                baseline_volume = sum(p["volume"] for p in baseline_volumes) / 60 if len(baseline_volumes) == 60 else 0
+                baseline_sorted=sorted((p["volume"] for p in baseline_volumes),reverse=True)
+                trimmed=baseline_sorted[2:]
+                baseline_volume = sum(trimmed) / len(trimmed) if len(baseline_volumes)==60 and trimmed else 0
                 max_volume_day = max(recent_volumes, key=lambda p: p["volume"])
                 vol_pct = (max_volume_day["volume"] / baseline_volume - 1) * 100 if baseline_volume else 0
                 spike = baseline_volume > 0 and max_volume_day["volume"] > 1.5 * baseline_volume
                 avg_dollar = sum(p["close"] * p["volume"] for p in points[-20:]) / 20
+                _,cross_date=latest_recent_signal(points,("golden","death"))
+                cross_kind,_=latest_recent_signal(points,("golden","death"))
+                _,zero_date=latest_recent_signal(points,("positive","negative"))
+                zero_kind,_=latest_recent_signal(points,("positive","negative"))
                 rows.append({"symbol": symbol, "close": current["close"], "change_pct": (current["close"] / previous["close"] - 1) * 100 if previous["close"] else 0,
-                    "golden": latest_event(points, "golden"), "positive": latest_event(points, "positive"), "negative": latest_event(points, "negative"), "death": latest_event(points, "death"),
+                    "golden": cross_date if cross_kind=="golden" else "", "positive": zero_date if zero_kind=="positive" else "", "negative": zero_date if zero_kind=="negative" else "", "death": cross_date if cross_kind=="death" else "",
                     "volume": current["volume"], "vol_pct": vol_pct, "avg_dollar_volume": avg_dollar, "spike": spike,
-                    "spike_dates": [max_volume_day["date"]] if spike else [], "macd": current["macd"], "signal": current["signal"], "date": current["date"]})
+                    "spike_dates": [max_volume_day["date"]] if spike else [], "macd": current["macd"], "signal": current["signal"], "date": current["date"],"groups":[group],"change":current["close"]-previous["close"]})
             except Exception:
                 continue
-        label = GROUPS[group][0]
-        return {"group": group, "group_label": label, "as_of": max((r["date"] for r in rows), default=""), "rows": rows, "count": len(rows), "total": len(symbols), "offset": offset, "next_offset": offset + limit if offset + limit < len(symbols) else None, "volume_threshold": 1.5, "volume_window": 5, "volume_baseline_window": 60}
+        as_of=max((r["date"] for r in rows),default="")
+        groups={k:{"label":UI_LABELS[k],"count":len(rows) if group==k else 0,"target_count":len(symbols) if group==k else 0} for k in UI_GROUPS}
+        groups[group]={"label":label,"count":len(rows),"target_count":len(symbols)}
+        return {"status":"complete","phase":"published","group":group,"group_label":label,"as_of":as_of,"published_at":datetime.now(timezone.utc).isoformat(),"rows":rows,"missing":[],"groups":groups,"count":len(rows),"total":len(symbols),"offset":offset,"next_offset":offset+limit if offset+limit<len(symbols) else None,"volume_threshold":1.5,"volume_window":5,"volume_baseline_window":60}
