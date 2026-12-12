@@ -376,7 +376,7 @@ class Default(WorkerEntrypoint):
             raise ValueError("未知的股票分類")
 
         asset = await self.env.ASSETS.fetch(
-            Request.new("https://assets.local/data/market-scan-latest.json")
+            Request("https://assets.local/data/market-scan-latest.json")
         )
         if not asset.ok:
             raise ValueError("備援站尚未發布完整掃描資料")
