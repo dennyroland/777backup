@@ -37,6 +37,8 @@ LABELS = {
     "death_cross": "MACD 死亡交叉",
 }
 SCHEMA_READY = False
+DEFAULT_SHEET_ID = "1miH6Rv7AS0xI8bxM-9X-kHTErM3SuPmx-55xh4-nj28"
+DEFAULT_SHEET_GID = "0"
 
 
 def plain(value):
@@ -278,9 +280,9 @@ class Default(WorkerEntrypoint):
         return {"alerts": alerts, "errors": errors}
 
     async def sync_sheet(self, force=False):
-        sheet_id = str(getattr(self.env, "SHEET_ID", "") or "")
+        sheet_id = str(getattr(self.env, "SHEET_ID", "") or DEFAULT_SHEET_ID)
         if not sheet_id: return {"count": 0, "new": 0, "error": None, "message": "尚未設定 Google Sheet"}
-        gid = str(getattr(self.env, "SHEET_GID", "0") or "0")
+        gid = str(getattr(self.env, "SHEET_GID", "") or DEFAULT_SHEET_GID)
         url = f"https://docs.google.com/spreadsheets/d/{quote(sheet_id)}/export?format=csv&gid={quote(gid)}"
         response = await fetch(url, headers={"User-Agent": "Denny888-PWA/1.0"})
         if not response.ok: return {"count": 0, "new": 0, "error": f"Google Sheet 回應 {response.status}"}
@@ -308,8 +310,8 @@ class Default(WorkerEntrypoint):
 
     async def market_symbols(self, group):
         if group in ("sheet", "etf"):
-            sheet_id=str(getattr(self.env,"SHEET_ID","") or "")
-            gid=str(getattr(self.env,"SHEET_GID","0") or "0")
+            sheet_id=str(getattr(self.env,"SHEET_ID","") or DEFAULT_SHEET_ID)
+            gid=str(getattr(self.env,"SHEET_GID","") or DEFAULT_SHEET_GID)
             if not sheet_id: raise ValueError("尚未設定 Google Sheet")
             csv_text=await (await fetch(f"https://docs.google.com/spreadsheets/d/{quote(sheet_id)}/export?format=csv&gid={quote(gid)}")).text()
             reader=csv.DictReader(io.StringIO(csv_text)); rows=list(reader)
