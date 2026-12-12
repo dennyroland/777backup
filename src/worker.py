@@ -7,7 +7,7 @@ import re
 from datetime import datetime, timezone, timedelta
 from urllib.parse import quote, unquote
 
-from workers import WorkerEntrypoint, Response, fetch
+from workers import WorkerEntrypoint, Request, Response, fetch
 
 
 GROUPS = {
@@ -369,15 +369,51 @@ class Default(WorkerEntrypoint):
         return symbols
 
     async def market_scan(self, parsed):
-        group = str(parsed.searchParams.get("group") or "healthcare")
-        offset = int(parsed.searchParams.get("offset") or "0")
-        limit = min(15, max(1, int(parsed.searchParams.get("limit") or "15")))
+        group = str(parsed.searchParams.get("group") or "sheet")
         if group == "my":
             return await self.scan_symbols([],group,UI_LABELS[group])
+        if group not in (*UI_GROUPS, "all") or group == "my":
+            raise ValueError("未知的股票分類")
+
+        asset = await self.env.ASSETS.fetch(
+            Request.new("https://assets.local/data/market-scan-latest.json")
+        )
+        if not asset.ok:
+            raise ValueError("備援站尚未發布完整掃描資料")
+        publication = plain(await asset.json())
+        if publication.get("status") != "complete":
+            raise ValueError("備援站掃描資料尚未完成")
+
         if group == "all":
-            group="sp500"
-        symbols = await self.market_symbols(group)
-        return await self.scan_symbols(symbols,group,GROUPS[group][0],parsed)
+            rows = publication.get("rows", [])
+            missing = publication.get("missing", [])
+            count = publication.get("count", len(rows))
+            target_count = publication.get("target_count", count + len(missing))
+            missing_count = publication.get("missing_count", max(0, target_count - count))
+            group_label = UI_LABELS[group]
+        else:
+            rows = [row for row in publication.get("rows", []) if group in row.get("groups", [])]
+            missing = [item for item in publication.get("missing", []) if group in item.get("groups", [])]
+            coverage = publication.get("groups", {}).get(group, {})
+            count = coverage.get("count", len(rows))
+            target_count = coverage.get("target_count", count + len(missing))
+            missing_count = coverage.get("missing_count", max(0, target_count - count))
+            group_label = UI_LABELS[group]
+
+        return {
+            **publication,
+            "group": group,
+            "group_label": group_label,
+            "rows": rows,
+            "missing": missing,
+            "count": count,
+            "target_count": target_count,
+            "total": target_count,
+            "missing_count": missing_count,
+            "groups": publication.get("groups", {}),
+            "offset": 0,
+            "next_offset": None,
+        }
 
     async def scan_symbols(self,symbols,group,label,parsed=None):
         offset = int(parsed.searchParams.get("offset") or "0") if parsed else 0
