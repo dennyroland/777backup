@@ -77,7 +77,7 @@ class Default(WorkerEntrypoint):
         try:
             await self.ensure_schema()
             if path == "/health":
-                return Response.json({"ok": True, "worker": "denny888"})
+                return Response.json({"ok": True, "worker": "dennyusbk"})
             if path == "/api/holdings" and method == "GET":
                 await self.sync_sheet()
                 return Response.json(await self.all("SELECT symbol, shares, cost FROM holdings ORDER BY symbol"))

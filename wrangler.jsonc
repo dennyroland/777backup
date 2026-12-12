@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "denny888",
+  "name": "dennyusbk",
   "main": "src/worker.py",
   "compatibility_date": "2026-11-19",
   "compatibility_flags": ["python_workers"],
@@ -13,8 +13,8 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "denny123",
-      "database_id": "4239e9da-275f-4876-99be-dcfe8295546b",
+      "database_name": "dennyusbk",
+      "database_id": "1007e289-2f13-418b-8dc3-b252f00bb5c6",
       "migrations_dir": "migrations"
     }
   ]
