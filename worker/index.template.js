@@ -70,19 +70,48 @@ async function history(symbol) {
     date:new Date(ts*1000).toISOString().slice(0,10), open:Number(quote.open?.[i]), high:Number(quote.high?.[i]),
     low:Number(quote.low?.[i]), close:Number(quote.close?.[i]), volume:Number(quote.volume?.[i]||0)
   })).filter(p=>Number.isFinite(p.close) && Number.isFinite(p.open) && Number.isFinite(p.high) && Number.isFinite(p.low));
-  const data = enrich(points);
+  const data = enrich(points.slice(-200));
   cache.set(symbol,{at:Date.now(),data}); return data;
 }
+function qualifiedCrossIndexes(points, window=120) {
+  const start=Math.max(0,points.length-window), recent=points.slice(start), result={golden:new Set(),death:new Set()};
+  if(recent.length<2)return result;
+  let side=recent[0].macd<=0?-1:1, extremeIndex=0, extremeValue=recent[0].macd, candidate=null;
+  const finish=()=>{if(candidate!==null)result[side<0?'golden':'death'].add(start+candidate)};
+  for(let i=1;i<recent.length;i++){
+    const current=recent[i], currentSide=current.macd<=0?-1:1;
+    if(currentSide!==side){finish();side=currentSide;extremeIndex=i;extremeValue=current.macd;candidate=null;continue}
+    const makesNewExtreme=side<0?current.macd<extremeValue:current.macd>extremeValue;
+    if(makesNewExtreme){extremeIndex=i;extremeValue=current.macd;candidate=null}
+    if(i<=extremeIndex)continue;
+    const previous=recent[i-1], crossedUp=previous.macd<=previous.signal&&current.macd>current.signal,
+      crossedDown=previous.macd>=previous.signal&&current.macd<current.signal;
+    if(side<0&&crossedUp)candidate=i;else if(side>0&&crossedDown)candidate=i;
+  }
+  finish();return result;
+}
 function events(points) {
-  const rows=[];
+  const rows=[], start=Math.max(0,points.length-120), qualified=qualifiedCrossIndexes(points);
   for(let i=1;i<points.length;i++){
     const a=points[i-1],b=points[i];
-    if(a.macd<=a.signal&&b.macd>b.signal)rows.push({kind:"golden",label:"黃金交叉",date:b.date});
-    if(a.macd>=a.signal&&b.macd<b.signal)rows.push({kind:"death",label:"死亡交叉",date:b.date});
+    if(i>=start&&qualified.golden.has(i))rows.push({kind:"golden",label:"黃金交叉",date:b.date});
+    if(i>=start&&qualified.death.has(i))rows.push({kind:"death",label:"死亡交叉",date:b.date});
     if(a.histogram<=0&&b.histogram>0)rows.push({kind:"positive",label:"MACD 柱狀體負轉正",date:b.date});
     if(a.histogram>=0&&b.histogram<0)rows.push({kind:"negative",label:"MACD 柱狀體正轉負",date:b.date});
   }
   return rows;
+}
+function recentEvents(points,kinds,window=3){
+  const cutoff=new Set(points.slice(-window).map(p=>p.date));
+  const candidates=events(points).filter(e=>kinds.includes(e.kind)&&cutoff.has(e.date));
+  const result=[];
+  for(const pair of [["golden","death"],["positive","negative"]]){
+    if(!pair.every(kind=>kinds.includes(kind)))continue;
+    const newest=candidates.filter(e=>pair.includes(e.kind)).sort((a,b)=>b.date.localeCompare(a.date))[0];
+    if(newest)result.push(newest);
+  }
+  const paired=new Set(["golden","death","positive","negative"]);
+  return [...result,...candidates.filter(e=>!paired.has(e.kind))].sort((a,b)=>a.date.localeCompare(b.date));
 }
 async function detail(symbol) {
   const points=(await history(symbol)).slice(-240); return {symbol:validSymbol(symbol),date:points.at(-1)?.date||"",points,events:events(points).reverse()};
@@ -120,19 +149,19 @@ async function api(request, url) {
   }
   if(path==="/api/alerts"){
     const holdings=decodeHoldings(request),rows=[];
-    for(const holding of holdings){try{const points=await history(holding.symbol);for(const event of events(points.slice(-120)).slice(-30)){const p=points.find(x=>x.date===event.date);rows.push({symbol:holding.symbol,kind:event.kind,label:event.label,date:event.date,macd:p?.macd||0,signal:p?.signal||0});}}catch{}}
+    for(const holding of holdings){try{const points=await history(holding.symbol);for(const event of events(points).slice(-30)){const p=points.find(x=>x.date===event.date);rows.push({symbol:holding.symbol,kind:event.kind,label:event.label,date:event.date,macd:p?.macd||0,signal:p?.signal||0});}}catch{}}
     return json(rows.sort((a,b)=>b.date.localeCompare(a.date)).slice(0,100));
   }
   if(path==="/api/scan"&&method==="POST"){
     const holdings=decodeHoldings(request),alerts=[],errors=[];
-    for(const holding of holdings){try{const points=await history(holding.symbol);const latest=events(points.slice(-3));for(const e of latest){const p=points.find(x=>x.date===e.date);alerts.push({symbol:holding.symbol,kind:e.kind,label:e.label,date:e.date,macd:p.macd,signal:p.signal});}}catch(error){errors.push({symbol:holding.symbol,error:error.message});}}
+    for(const holding of holdings){try{const points=await history(holding.symbol);const latest=recentEvents(points,["golden","death","positive","negative"],3);for(const e of latest){const p=points.find(x=>x.date===e.date);alerts.push({symbol:holding.symbol,kind:e.kind,label:e.label,date:e.date,macd:p.macd,signal:p.signal});}}catch(error){errors.push({symbol:holding.symbol,error:error.message});}}
     return json({alerts,errors});
   }
   if(path==="/api/sync-sheet"&&method==="POST") return json({count:0,new:0,error:"Codex Site 版本使用此瀏覽器的本機持股清單。"});
   if(path==="/api/market-scan"){
     const group=url.searchParams.get("group")||"healthcare", symbols=GROUPS[group]||GROUPS.healthcare;
     const settled=await Promise.allSettled(symbols.map(async symbol=>{const points=await history(symbol),p=points.at(-1),prev=points.at(-2),v=points.slice(-21,-1).reduce((s,x)=>s+x.volume,0)/20,recent=points.slice(-5),baseline=points.slice(-65,-5),trimmedBaseline=baseline.length===60?[...baseline].sort((a,b)=>a.volume-b.volume).slice(0,58):[],baselineVolume=trimmedBaseline.length===58?trimmedBaseline.reduce((s,x)=>s+x.volume,0)/58:0,maxVolumeDay=recent.reduce((best,x)=>x.volume>best.volume?x:best,recent[0]||p),spike=baselineVolume>0&&maxVolumeDay.volume>1.5*baselineVolume;
-      const ev=events(points.slice(-120)),last=k=>[...ev].reverse().find(x=>x.kind===k)?.date||"";
+      const ev=recentEvents(points,["golden","death","positive","negative"],3),last=k=>ev.find(x=>x.kind===k)?.date||"";
       return {symbol,close:p.close,change_pct:prev?(p.close/prev.close-1)*100:0,golden:last("golden"),death:last("death"),positive:last("positive"),negative:last("negative"),volume:p.volume,vol_pct:baselineVolume?(maxVolumeDay.volume/baselineVolume-1)*100:0,spike,spike_dates:spike?[maxVolumeDay.date]:[],avg_dollar_volume:v*p.close,macd:p.macd,signal:p.signal,date:p.date};}));
     const rows=settled.filter(x=>x.status==="fulfilled").map(x=>x.value); if(!rows.length)return json({error:"目前沒有可用行情，請稍後重試。"},503);
     return json({group,group_label:GROUP_LABELS[group]||group,as_of:rows.map(x=>x.date).sort().at(-1),rows,count:rows.length,volume_threshold:1.5,volume_window:5,volume_baseline_window:60});

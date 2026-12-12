@@ -31,8 +31,8 @@ FIXED_GROUPS = {
 UI_GROUPS = ("sp500", "midcap400", "dow", "healthcare", "financial", "telecom", "consumer", "energy", "russell2000", "sheet", "etf", "my", "nasdaq", "all")
 UI_LABELS = dict(zip(UI_GROUPS, ("S&P 500", "MidCap 400", "道瓊工業", "醫療保健", "金融", "電信", "消費品", "AI電力", "羅素2000", "觀察清單", "ETF清單", "我的持股", "NASDAQ", "全部 (合併去重)")))
 LABELS = {
-    "macd_positive": "MACD 線轉正",
-    "macd_negative": "MACD 線轉負",
+    "macd_positive": "MACD 柱狀體負轉正",
+    "macd_negative": "MACD 柱狀體正轉負",
     "golden_cross": "MACD 黃金交叉",
     "death_cross": "MACD 死亡交叉",
 }
@@ -62,32 +62,86 @@ def ema(values, period):
     return result
 
 
+def qualifying_macd_crosses(points, window=120):
+    """Use Denny777's latest-extreme rule for signal-line crosses in each MACD zero-axis phase."""
+    start = max(0, len(points) - window)
+    recent = points[start:]
+    result = {"golden": set(), "death": set()}
+    if len(recent) < 2:
+        return result
+
+    side = -1 if recent[0]["macd"] <= 0 else 1
+    extreme_index = 0
+    extreme_value = recent[0]["macd"]
+    candidate = None
+
+    def finish():
+        if candidate is not None:
+            result["golden" if side < 0 else "death"].add(start + candidate)
+
+    for index in range(1, len(recent)):
+        current = recent[index]
+        current_side = -1 if current["macd"] <= 0 else 1
+        if current_side != side:
+            finish()
+            side = current_side
+            extreme_index = index
+            extreme_value = current["macd"]
+            candidate = None
+            continue
+
+        makes_new_extreme = current["macd"] < extreme_value if side < 0 else current["macd"] > extreme_value
+        if makes_new_extreme:
+            extreme_index = index
+            extreme_value = current["macd"]
+            candidate = None
+        if index <= extreme_index:
+            continue
+
+        previous = recent[index - 1]
+        crossed_up = previous["macd"] <= previous["signal"] and current["macd"] > current["signal"]
+        crossed_down = previous["macd"] >= previous["signal"] and current["macd"] < current["signal"]
+        if side < 0 and crossed_up:
+            candidate = index
+        elif side > 0 and crossed_down:
+            candidate = index
+    finish()
+    return result
+
+
+def signal_events(points, window=120):
+    """Chart events: qualified signal-line crosses and histogram zero-axis flips."""
+    start = max(0, len(points) - window)
+    qualified = qualifying_macd_crosses(points, window)
+    rows = []
+    for index in range(1, len(points)):
+        previous, current = points[index - 1], points[index]
+        if index >= start:
+            if index in qualified["golden"]:
+                rows.append({"kind": "golden", "label": "黃金交叉", "date": current["date"]})
+            if index in qualified["death"]:
+                rows.append({"kind": "death", "label": "死亡交叉", "date": current["date"]})
+        if previous["histogram"] <= 0 < current["histogram"]:
+            rows.append({"kind": "positive", "label": "MACD 柱狀體負轉正", "date": current["date"]})
+        if previous["histogram"] >= 0 > current["histogram"]:
+            rows.append({"kind": "negative", "label": "MACD 柱狀體正轉負", "date": current["date"]})
+    return rows
+
+
+def latest_recent_signal(points, kinds, window=3):
+    """Return only the newest event direction in the last N trading bars."""
+    cutoff = {point["date"] for point in points[-window:]}
+    events = [(event["date"], event["kind"]) for event in signal_events(points)
+              if event["kind"] in kinds and event["date"] in cutoff]
+    if not events:
+        return "", ""
+    latest_date, latest_kind = max(events)
+    return latest_kind, latest_date
+
+
 def latest_event(points, kind):
-    for i in range(len(points) - 1, 0, -1):
-        prev, cur = points[i - 1], points[i]
-        if kind == "golden" and prev["macd"] <= prev["signal"] and cur["macd"] > cur["signal"]:
-            return cur["date"]
-        if kind == "death" and prev["macd"] >= prev["signal"] and cur["macd"] < cur["signal"]:
-            return cur["date"]
-        if kind == "positive" and prev["histogram"] <= 0 < cur["histogram"]:
-            return cur["date"]
-        if kind == "negative" and prev["histogram"] >= 0 > cur["histogram"]:
-            return cur["date"]
-    return ""
-
-
-def latest_recent_signal(points, kinds, window=5):
-    """Return only the newest zero-cross/crossover direction in the last N bars."""
-    cutoff={p["date"] for p in points[-window:]}
-    events=[]
-    for i in range(1,len(points)):
-        a,b=points[i-1],points[i]
-        if b["date"] not in cutoff: continue
-        if "positive" in kinds and a["histogram"]<=0<b["histogram"]:events.append((b["date"],"positive"))
-        if "negative" in kinds and a["histogram"]>=0>b["histogram"]:events.append((b["date"],"negative"))
-        if "golden" in kinds and a["macd"]<=a["signal"] and b["macd"]>b["signal"]:events.append((b["date"],"golden"))
-        if "death" in kinds and a["macd"]>=a["signal"] and b["macd"]<b["signal"]:events.append((b["date"],"death"))
-    return max(events,default=("", ""))[1], max(events,default=("", ""))[0]
+    return next((event["date"] for event in reversed(signal_events(points))
+                 if event["kind"] == kind), "")
 
 
 class Default(WorkerEntrypoint):
@@ -227,8 +281,10 @@ class Default(WorkerEntrypoint):
             close = float(vals[0]); adj = adjusted[i] if i < len(adjusted) else close
             factor = float(adj) / close if close else 1
             rows.append({"date": datetime.fromtimestamp(stamp, timezone.utc).date().isoformat(), "open": float(vals[1]) * factor, "high": float(vals[2]) * factor, "low": float(vals[3]) * factor, "close": float(adj), "volume": float(volumes[i] or 0) if i < len(volumes) else 0})
-        if not rows:
-            raise ValueError(f"{symbol} 找不到可用的日線資料")
+        # Denny777 calculates every indicator from its latest 200 stored bars.
+        rows = rows[-200:]
+        if len(rows) < 35:
+            raise ValueError(f"{symbol} 日線不足 35 根，暫不計算 MACD")
         c = [r["close"] for r in rows]
         macd12, macd26 = ema(c, 12), ema(c, 26)
         macd = [a - b for a, b in zip(macd12, macd26)]
@@ -244,12 +300,7 @@ class Default(WorkerEntrypoint):
             point = {**row, "macd": macd[i], "signal": signal[i], "histogram": macd[i] - signal[i]}
             point.update({f"ma{window}": moving_averages[window][i] for window in moving_averages})
             points.append(point)
-        events = []
-        for i in range(1, len(points)):
-            prev, cur = points[i - 1], points[i]
-            for condition, kind, label in ((prev["macd"] <= prev["signal"] and cur["macd"] > cur["signal"], "golden", "黃金交叉"), (prev["macd"] >= prev["signal"] and cur["macd"] < cur["signal"], "death", "死亡交叉"), (prev["histogram"] <= 0 < cur["histogram"], "positive", "MACD 負轉正"), (prev["histogram"] >= 0 > cur["histogram"], "negative", "MACD 正轉負")):
-                if condition:
-                    events.append({"kind": kind, "label": label, "date": cur["date"]})
+        events = signal_events(points)
         spike_date=""
         if len(points)>=65:
             baseline=sorted((p["volume"] for p in points[-65:-5]),reverse=True)[2:]
@@ -267,12 +318,13 @@ class Default(WorkerEntrypoint):
             try:
                 points = (await self.stock_data(symbol))["points"]
                 if len(points) < 2: continue
-                a, b = points[-2], points[-1]; found = []
-                if a["histogram"] <= 0 < b["histogram"]: found.append(("macd_positive", "MACD 負轉正"))
-                if a["histogram"] >= 0 > b["histogram"]: found.append(("macd_negative", "MACD 正轉負"))
-                if a["macd"] <= a["signal"] and b["macd"] > b["signal"]: found.append(("golden_cross", "MACD 黃金交叉"))
-                if a["macd"] >= a["signal"] and b["macd"] < b["signal"]: found.append(("death_cross", "MACD 死亡交叉"))
-                for kind, label in found:
+                b = points[-1]
+                kind_map = {"positive": "macd_positive", "negative": "macd_negative",
+                            "golden": "golden_cross", "death": "death_cross"}
+                found = [event for event in signal_events(points) if event["date"] == b["date"]]
+                for event in found:
+                    kind = kind_map[event["kind"]]
+                    label = LABELS[kind]
                     inserted = await self.run("INSERT OR IGNORE INTO alerts(symbol,kind,signal_date,macd,signal,created_at) VALUES(?,?,?,?,?,?)", symbol, kind, b["date"], b["macd"], b["signal"], datetime.now(timezone.utc).isoformat())
                     meta = plain(getattr(inserted, "meta", None)) or {}
                     if meta.get("changes", 0): alerts.append({"symbol": symbol, "kind": kind, "label": label, "date": b["date"], "macd": round(b["macd"], 4), "signal": round(b["signal"], 4)})
@@ -433,10 +485,8 @@ class Default(WorkerEntrypoint):
                 vol_pct = (max_volume_day["volume"] / baseline_volume - 1) * 100 if baseline_volume else 0
                 spike = baseline_volume > 0 and max_volume_day["volume"] > 1.5 * baseline_volume
                 avg_dollar = sum(p["close"] * p["volume"] for p in points[-20:]) / min(20,len(points))
-                _,cross_date=latest_recent_signal(points,("golden","death"))
-                cross_kind,_=latest_recent_signal(points,("golden","death"))
-                _,zero_date=latest_recent_signal(points,("positive","negative"))
-                zero_kind,_=latest_recent_signal(points,("positive","negative"))
+                cross_kind,cross_date=latest_recent_signal(points,("golden","death"))
+                zero_kind,zero_date=latest_recent_signal(points,("positive","negative"))
                 rows.append({"symbol": symbol, "close": current["close"], "change_pct": (current["close"] / previous["close"] - 1) * 100 if previous["close"] else 0,
                     "golden": cross_date if cross_kind=="golden" else "", "positive": zero_date if zero_kind=="positive" else "", "negative": zero_date if zero_kind=="negative" else "", "death": cross_date if cross_kind=="death" else "",
                     "volume": current["volume"], "vol_pct": vol_pct, "avg_dollar_volume": avg_dollar, "spike": spike,
