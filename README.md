@@ -9,3 +9,5 @@
 The deployment is configured through `wrangler.jsonc`. GitHub commits to `main` are intended to deploy this repository to the separate `dennyusbk` Worker. This repository does not deploy to the Raspberry Pi or modify `dennyroland/denny777`.
 
 The Worker currently fetches market data from Yahoo Finance for its market scan and stock detail endpoints. The D1 database stores holdings, alerts, cached groups, and scan results independently from other deployments.
+
+`requirements-flask.txt` preserves the original Flask app's Python dependencies for local use. Cloudflare's Python Worker deploy uses `pyproject.toml` and `workers-py` instead.
