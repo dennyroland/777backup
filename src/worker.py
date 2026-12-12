@@ -16,6 +16,9 @@ GROUPS = {
     "dow": ("道瓊工業", None, 30),
     "nasdaq": ("NASDAQ", None, 5000),
     "russell2000": ("羅素2000", None, 2000),
+    "sheet": ("觀察清單", None, 0),
+    "etf": ("ETF清單", None, 0),
+    "my": ("我的持股", None, 0),
     "healthcare": ("Healthcare", "Healthcare", 50),
     "financial": ("Financials", "Financial Services", 10),
     "telecom": ("Telecom operators", "Telecom Services", 10),
@@ -222,8 +225,8 @@ class Default(WorkerEntrypoint):
             close = float(vals[0]); adj = adjusted[i] if i < len(adjusted) else close
             factor = float(adj) / close if close else 1
             rows.append({"date": datetime.fromtimestamp(stamp, timezone.utc).date().isoformat(), "open": float(vals[1]) * factor, "high": float(vals[2]) * factor, "low": float(vals[3]) * factor, "close": float(adj), "volume": float(volumes[i] or 0) if i < len(volumes) else 0})
-        if len(rows) < 35:
-            raise ValueError(f"{symbol} 日線資料不足")
+        if not rows:
+            raise ValueError(f"{symbol} 找不到可用的日線資料")
         c = [r["close"] for r in rows]
         macd12, macd26 = ema(c, 12), ema(c, 26)
         macd = [a - b for a, b in zip(macd12, macd26)]
@@ -391,7 +394,7 @@ class Default(WorkerEntrypoint):
                 max_volume_day = max(recent_volumes, key=lambda p: p["volume"])
                 vol_pct = (max_volume_day["volume"] / baseline_volume - 1) * 100 if baseline_volume else 0
                 spike = baseline_volume > 0 and max_volume_day["volume"] > 1.5 * baseline_volume
-                avg_dollar = sum(p["close"] * p["volume"] for p in points[-20:]) / 20
+                avg_dollar = sum(p["close"] * p["volume"] for p in points[-20:]) / min(20,len(points))
                 _,cross_date=latest_recent_signal(points,("golden","death"))
                 cross_kind,_=latest_recent_signal(points,("golden","death"))
                 _,zero_date=latest_recent_signal(points,("positive","negative"))
