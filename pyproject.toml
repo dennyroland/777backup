@@ -1,9 +1,9 @@
 [project]
-name = "denny888"
+name = "dennyusbk"
 version = "1.0.0"
 description = "Denny888 US stock MACD PWA"
 requires-python = ">=3.13"
-dependencies = []
+dependencies = ["workers-runtime-sdk"]
 
 [dependency-groups]
-dev = ["workers-py", "workers-runtime-sdk"]
+dev = ["workers-py>=1.9"]
