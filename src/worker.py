@@ -312,12 +312,12 @@ class Default(WorkerEntrypoint):
             gid=str(getattr(self.env,"SHEET_GID","0") or "0")
             if not sheet_id: raise ValueError("尚未設定 Google Sheet")
             csv_text=await (await fetch(f"https://docs.google.com/spreadsheets/d/{quote(sheet_id)}/export?format=csv&gid={quote(gid)}")).text()
-            rows=list(csv.reader(io.StringIO(csv_text)))
-            if not rows: return []
-            header=[x.strip().casefold() for x in rows[0]]
-            col=next((i for i,h in enumerate(header) if h in (("美股觀察名單","觀察清單") if group=="sheet" else ("美股etf名單","etf清單"))),None)
-            if col is None: col=2 if group=="sheet" else 1
-            return list(dict.fromkeys(valid_symbol(row[col]) for row in rows[1:] if len(row)>col and row[col].strip()))
+            reader=csv.DictReader(io.StringIO(csv_text)); rows=list(reader)
+            headers={str(h or "").strip().casefold():h for h in reader.fieldnames or []}
+            expected=("美股觀察名單","觀察清單") if group=="sheet" else ("美股etf名單","etf清單")
+            col=next((headers[k] for k in expected if k in headers),None)
+            if col is None: raise ValueError(f"Google Sheet 找不到 {UI_LABELS[group]} 欄位")
+            return list(dict.fromkeys(valid_symbol(row.get(col)) for row in rows if str(row.get(col) or "").strip()))
         if group not in GROUPS: raise ValueError("未知的股票分類")
         if group in FIXED_GROUPS:
             symbols = FIXED_GROUPS[group]

@@ -5,6 +5,10 @@
   "compatibility_date": "2026-11-19",
   "compatibility_flags": ["python_workers"],
   "workers_dev": true,
+  "vars": {
+    "SHEET_ID": "1miH6Rv7AS0xI8bxM-9X-kHTErM3SuPmx-55xh4-nj28",
+    "SHEET_GID": "0"
+  },
   "assets": {
     "directory": "./static/",
     "binding": "ASSETS",
