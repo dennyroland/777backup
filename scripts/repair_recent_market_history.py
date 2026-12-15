@@ -46,7 +46,12 @@ def repair(db_path: Path):
                 # No missing bars means this session already has usable history.
                 continue
         if not missing_by_day:
-            print("No missing session bars found.", flush=True)
+            # Signal rows are a derived snapshot. Recompute the entire latest
+            # publication even when no new bars were downloaded, so rows left
+            # stale by a prior partial repair cannot keep showing old events.
+            symbols = sorted(set(json.loads(saved[0]["results"] or "{}")))
+            updated = recalculate_latest_scan_rows(db_path, symbols)
+            print(f"No missing session bars found; recomputed {updated} latest rows.", flush=True)
             return
 
         start_day, end_day = min(missing_by_day), max(missing_by_day)
@@ -111,7 +116,10 @@ def repair(db_path: Path):
                             break
                     if not still_missing:
                         unresolved.discard(symbol)
-        updated = recalculate_latest_scan_rows(db_path, restored_symbols)
+        # Recalculate every published symbol, not only those for which this
+        # run inserted at least one bar. A symbol can still have stale signal
+        # dates after a previous partial backfill or failed source response.
+        updated = recalculate_latest_scan_rows(db_path, symbols)
         for day in missing_by_day:
             present = {row[0] for row in connection.execute("SELECT symbol FROM market_bars WHERE day=?", (day,))}
             if set(symbols).issubset(present):
