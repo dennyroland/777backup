@@ -3,10 +3,10 @@ name: Scheduled market scan
 on:
   workflow_dispatch:
   schedule:
-    # Check hourly around the US close and through the five hourly retries.
-    # The exchange calendar in scheduled_market_scan.py handles weekends,
-    # holidays, and daylight-saving changes.
-    - cron: "0 0-3,20-23 * * *"
+    # Check hourly so missed close windows, confirmation retries, and backfills
+    # are picked up without depending on a particular UTC/DST schedule window.
+    # The exchange calendar keeps non-trading days and not-yet-due checks idle.
+    - cron: "0 * * * *"
 
 permissions:
   contents: write
