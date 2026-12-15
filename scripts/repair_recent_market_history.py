@@ -3,12 +3,15 @@
 import json
 import os
 import sqlite3
+import sys
 from datetime import date, timedelta
 from pathlib import Path
 
 import exchange_calendars as xcals
 import pandas as pd
 import yfinance as yf
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from market_scan_store import _symbol_frame, recalculate_latest_scan_rows
 
