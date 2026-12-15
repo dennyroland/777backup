@@ -1,0 +1,4 @@
+exchange-calendars>=4.11,<5
+numpy>=2,<3
+pandas>=2,<3
+yfinance>=0.2.50,<1
