@@ -2,6 +2,11 @@ name: Scheduled market scan
 
 on:
   workflow_dispatch:
+    inputs:
+      repair_recent_history:
+        description: "Fill missing bars between the latest two published scans, preserving existing historical rows"
+        type: boolean
+        default: false
   schedule:
     # Check hourly so missed close windows, confirmation retries, and backfills
     # are picked up without depending on a particular UTC/DST schedule window.
@@ -34,6 +39,12 @@ jobs:
 
       - name: Install scan dependencies
         run: python -m pip install --disable-pip-version-check -r requirements-scan.txt
+
+      - name: Repair missing recent session bars
+        if: github.event_name == 'workflow_dispatch' && inputs.repair_recent_history
+        env:
+          DENNY888_DB_PATH: data/market_snapshot.sqlite
+        run: python scripts/repair_recent_market_history.py
 
       - name: Run due scan, review, or backfill
         env:

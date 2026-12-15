@@ -5,6 +5,7 @@ import math
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -33,6 +34,17 @@ PERMANENTLY_EXCLUDED_SYMBOLS = frozenset({"POWB", "SVA"})
 
 class ScanUnavailable(RuntimeError):
     """A scheduled run could not publish a usable market snapshot."""
+
+
+@lru_cache(maxsize=32)
+def _recent_xnys_dates(latest_day, window):
+    import exchange_calendars as xcals
+
+    calendar = xcals.get_calendar("XNYS")
+    sessions = calendar.sessions_in_range(
+        pd.Timestamp(latest_day - timedelta(days=14)), pd.Timestamp(latest_day)
+    )[-window:]
+    return tuple(stamp.date().isoformat() for stamp in sessions)
 
 
 def _keep_latest_opposed_signal(events, first_kind, second_kind):
@@ -490,6 +502,40 @@ def enqueue_backfill_sessions(db_path, latest_session):
         db.execute("UPDATE market_scan_backfill_state SET last_enqueued_session=? WHERE id=1",
                    (latest_session.isoformat(),))
 
+        # An imported snapshot can already contain the latest published day
+        # while its durable queue cursor was initialized to that same day.
+        # Recover any exchange sessions missing between the two newest saved
+        # scans so a one-time/imported gap cannot silently become permanent.
+        saved_days = db.execute(
+            "SELECT session_date,members,results FROM daily_market_scans WHERE session_date<=? ORDER BY session_date DESC LIMIT 2",
+            (latest_session.isoformat(),),
+        ).fetchall()
+        if len(saved_days) == 2:
+            newest_day = date.fromisoformat(saved_days[0]["session_date"])
+            older_day = date.fromisoformat(saved_days[1]["session_date"])
+            if (newest_day - older_day).days > 1:
+                calendar = xcals.get_calendar("XNYS")
+                gap_sessions = calendar.sessions_in_range(
+                    pd.Timestamp(older_day + timedelta(days=1)),
+                    pd.Timestamp(newest_day - timedelta(days=1)),
+                )
+                required_symbols = set(json.loads(saved_days[0]["results"] or "{}"))
+                for stamp in gap_sessions:
+                    day = stamp.date().isoformat()
+                    if db.execute("SELECT 1 FROM daily_market_scans WHERE session_date=?", (day,)).fetchone():
+                        continue
+                    present_symbols = {row[0] for row in db.execute(
+                        "SELECT symbol FROM market_bars WHERE day=?", (day,)
+                    )}
+                    if required_symbols.issubset(present_symbols):
+                        continue
+                    db.execute("""INSERT INTO market_scan_backfill(session_date,members,roster_source_date,status)
+                                  VALUES(?,?,?,'pending') ON CONFLICT(session_date) DO UPDATE SET
+                                  members=COALESCE(market_scan_backfill.members,excluded.members),
+                                  roster_source_date=COALESCE(market_scan_backfill.roster_source_date,excluded.roster_source_date),
+                                  status='pending',next_retry_at=NULL,last_error='缺少交易日日線，排入補掃'""",
+                               (day, saved_days[1]["members"], saved_days[1]["session_date"]))
+
 
 def next_backfill_session(db_path, latest_session, *, now=None, include_latest=False):
     """Return the oldest due gap, without dropping it after a retry limit."""
@@ -648,7 +694,10 @@ def _calculate(symbol, frame, session, *, db_path=None, published_count=0):
             if indexes:
                 crosses[kind].iloc[[cross_offset + index for index in indexes]] = True
         for kind, condition in crosses.items():
-            recent = condition.tail(EVENT_WINDOW)
+            # Limit events by actual XNYS sessions, not the last N rows:
+            # a data gap must never make an old event look recent.
+            recent_days = set(_recent_xnys_dates(latest_day, EVENT_WINDOW))
+            recent = condition.loc[[index.date().isoformat() in recent_days for index in condition.index]]
             days = recent.index[recent]
             events[kind] = days[-1].date().isoformat() if len(days) else ""
         _normalize_recent_signals(events)
