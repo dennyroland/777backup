@@ -73,7 +73,7 @@ jobs:
               connection.close()
           PY
           python scripts/compress_market_snapshot.py
-          git add -A data/market_snapshot.sqlite data/market_snapshot.sqlite.gz static/data/market-scan-latest.json
+          git add -A data/market_snapshot.sqlite.gz static/data/market-scan-latest.json
           if git diff --cached --quiet; then
             echo "No scan data changed."
             exit 0
