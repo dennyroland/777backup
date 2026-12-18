@@ -40,6 +40,9 @@ jobs:
       - name: Install scan dependencies
         run: python -m pip install --disable-pip-version-check -r requirements-scan.txt
 
+      - name: Restore compressed market snapshot
+        run: python scripts/restore_market_snapshot.py
+
       - name: Repair missing recent session bars
         if: github.event_name == 'workflow_dispatch' && inputs.repair_recent_history
         env:
@@ -69,7 +72,8 @@ jobs:
           finally:
               connection.close()
           PY
-          git add data/market_snapshot.sqlite static/data/market-scan-latest.json
+          python scripts/compress_market_snapshot.py
+          git add -A data/market_snapshot.sqlite data/market_snapshot.sqlite.gz static/data/market-scan-latest.json
           if git diff --cached --quiet; then
             echo "No scan data changed."
             exit 0
